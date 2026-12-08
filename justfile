@@ -122,6 +122,11 @@ web port="8000":
 bench:
     go test ./... -bench=. -benchmem
 
+# Compare benchmark runs: just benchstat old.txt new.txt
+# benchstat lives in tools/go.mod, so it stays out of the shipped module graph.
+benchstat *args:
+    go tool -modfile=tools/go.mod benchstat {{args}}
+
 # Build example WASM plugin (requires TinyGo)
 build-example-wasm:
     tinygo build -o plugins/example-wasm/example-wasm.wasm \
