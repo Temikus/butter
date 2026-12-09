@@ -1,0 +1,1 @@
+{"choices":[{"finish_reason":"stop","index":0,"logprobs":null,"message":{"content":"Hi!","role":"assistant"}}],"created":1796772010,"id":"qpAYa_nvJZ-yi9sP0aCr-Q4","model":"google/gemini-2.5-flash-lite","object":"chat.completion","system_fingerprint":"","usage":{"completion_tokens":2,"extra_properties":{"google":{"traffic_type":"ON_DEMAND"}},"prompt_tokens":3,"total_tokens":5}}
