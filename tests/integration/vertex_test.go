@@ -72,7 +72,7 @@ func vertexServer(t testing.TB, env *vertexEnv) *httptest.Server {
 // vendKey creates an app key and returns it.
 func vendKey(t testing.TB, butterURL string) string {
 	t.Helper()
-	resp, err := http.Post(butterURL+"/v1/app-keys", "application/json", strings.NewReader(`{"label":"vertex"}`))
+	resp, err := testClient.Post(butterURL+"/v1/app-keys", "application/json", strings.NewReader(`{"label":"vertex"}`))
 	if err != nil {
 		t.Fatalf("vend: %v", err)
 	}
