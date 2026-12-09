@@ -103,7 +103,7 @@ providers:
   #   credentials_env: GCP_SA_TEAM_A        # the variable's name, not its value; it holds SA JSON or a path
   #   # credentials_file: /etc/butter/team-a-sa.json   # or a file; set exactly one
   #   region: global                        # default location: global, us, eu or a region
-  #   # keys, credential_mode and model_map are not supported for vertex
+  #   # keys, model_map and credential_mode: passthrough are not supported for vertex
   #   models:
   #     gemini-flash-team-a:
   #       id: gemini-3.5-flash
@@ -113,7 +113,6 @@ providers:
   #     claude-sonnet-team-a:
   #       id: claude-sonnet-4-6             # or publisher/model, e.g. anthropic/claude-sonnet-4-6
   #       region: us-east5                  # per-alias location overrides the default
-  #   # drop_params: [encoding_format]      # provider default; per-alias values replace it
   #
   # vertex-fallbacks:                       # a second project serving the same aliases
   #   type: vertex
