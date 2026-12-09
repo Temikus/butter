@@ -73,13 +73,18 @@ func (m *model) publisherURL(action string) string {
 // predictURL returns the rawPredict URL, or streamRawPredict when stream is
 // true, from the precomputed copy when there is one.
 func (m *model) predictURL(stream bool) string {
-	switch {
-	case stream && m.streamRawPredictURL != "":
-		return m.streamRawPredictURL
-	case stream:
-		return m.publisherURL("streamRawPredict")
-	case m.rawPredictURL != "":
-		return m.rawPredictURL
+	url, action := "", "rawPredict"
+	if stream {
+		action = "streamRawPredict"
 	}
-	return m.publisherURL("rawPredict")
+	if m.pre != nil {
+		url = m.pre.rawPredictURL
+		if stream {
+			url = m.pre.streamRawPredictURL
+		}
+	}
+	if url == "" {
+		url = m.publisherURL(action)
+	}
+	return url
 }

@@ -44,9 +44,14 @@ type model struct {
 	safetyMode string          // SafetyModeDefault or SafetyModeEnforce
 	dropParams []string
 	unlisted   bool // resolved under allow_unlisted_models; id is the client's name
+	// pre is set by precompute; nil means compute per request. A pointer,
+	// so the per-request copy for an unlisted name stays small.
+	pre *modelBytes
+}
 
-	// Request bytes built once by precompute. An unlisted name inherits
-	// only safetyExtraBody; it computes the others per request.
+// modelBytes are request bytes built once in New. An unlisted name shares
+// the provider defaults' copy, which has only safetyExtraBody.
+type modelBytes struct {
 	safetyExtraBody     json.RawMessage // wrapSafety(safety); nil when safety is nil
 	modelJSON           json.RawMessage
 	rawPredictURL       string
@@ -55,26 +60,34 @@ type model struct {
 
 // modelLiteral is the JSON "model" value Vertex's OpenAI endpoint reads.
 func (m *model) modelLiteral() json.RawMessage {
-	if m.modelJSON != nil {
-		return m.modelJSON
+	if m.pre != nil && m.pre.modelJSON != nil {
+		return m.pre.modelJSON
 	}
 	// publisher and id are safe path segments, so they need no JSON escaping.
 	return json.RawMessage(`"` + m.publisher + "/" + m.id + `"`)
 }
 
-// precompute fills the request bytes. Call it last: they derive from
-// safety, loc, publisher and id. Without an id only safetyExtraBody is set.
+// safetyExtraBody is the precomputed wrapSafety(m.safety), or nil.
+func (m *model) safetyExtraBody() json.RawMessage {
+	if m.pre == nil {
+		return nil
+	}
+	return m.pre.safetyExtraBody
+}
+
+// precompute builds m.pre. Call it last: the bytes derive from safety, loc,
+// publisher and id. Without an id only safetyExtraBody is set.
 func (m *model) precompute() {
-	m.safetyExtraBody = nil
+	pre := &modelBytes{}
 	if m.safety != nil {
-		m.safetyExtraBody = wrapSafety(m.safety)
+		pre.safetyExtraBody = wrapSafety(m.safety)
 	}
-	if m.id == "" {
-		return
+	if m.id != "" {
+		pre.modelJSON = json.RawMessage(`"` + m.publisher + "/" + m.id + `"`)
+		pre.rawPredictURL = m.publisherURL("rawPredict")
+		pre.streamRawPredictURL = m.publisherURL("streamRawPredict")
 	}
-	m.modelJSON = m.modelLiteral()
-	m.rawPredictURL = m.publisherURL("rawPredict")
-	m.streamRawPredictURL = m.publisherURL("streamRawPredict")
+	m.pre = pre
 }
 
 // splitPublisher reads "publisher/model". A bare claude-* name is

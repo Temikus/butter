@@ -101,7 +101,7 @@ func applySafety(fields map[string]json.RawMessage, m *model) error {
 	}
 
 	// extraBody is settings already wrapped for a request without extra_body.
-	settings, extraBody := m.safety, m.safetyExtraBody
+	settings, extraBody := m.safety, m.safetyExtraBody()
 	switch {
 	case m.safetyMode == SafetyModeEnforce: // alias settings, whatever the request has
 	case !isNull(google["safety_settings"]):
