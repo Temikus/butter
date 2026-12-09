@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -237,6 +238,7 @@ func TestVertexStartupFailures(t *testing.T) {
 		{"missing region", map[string]string{"region": ""}, "", "region"},
 		{"model_map set", nil, "    model_map: {a: b}\n", "model_map"},
 		{"credential_mode passthrough", nil, "    credential_mode: passthrough\n", "passthrough"},
+		{"keys set", nil, "    keys:\n      - key: not-a-real-key\n", "keys"},
 		{"unknown provider safety mode", nil, "    safety_settings_mode: strict\n", "safety_settings_mode"},
 		{"unknown alias safety mode", nil, "    models:\n      a: {id: gemini-3.5-flash, safety_settings_mode: strict}\n", "safety_settings_mode"},
 		{"enforce without alias settings", nil, "    models:\n      a: {id: gemini-3.5-flash, safety_settings_mode: enforce}\n", "enforce"},
@@ -304,6 +306,83 @@ func TestVertexCredentialsEnvAndSafety(t *testing.T) {
 	}
 	if ts.hits.Load() == 0 {
 		t.Error("credentials_env did not reach the token endpoint")
+	}
+}
+
+// The first token fetches run at once: each request waits for all of them,
+// so a serial startup sees one in flight and times out.
+func TestVertexFirstTokenFetchesConcurrent(t *testing.T) {
+	const n = 3
+	var (
+		inflight, peak atomic.Int64
+		all            = make(chan struct{})
+		closeAll       sync.Once
+	)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		cur := inflight.Add(1)
+		defer inflight.Add(-1)
+		for p := peak.Load(); cur > p && !peak.CompareAndSwap(p, cur); p = peak.Load() {
+		}
+		if cur == n {
+			closeAll.Do(func() { close(all) })
+		}
+		select {
+		case <-all:
+		case <-time.After(2 * time.Second):
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"access_token":"tok","token_type":"Bearer","expires_in":3600}`)
+	}))
+	t.Cleanup(ts.Close)
+	sa := writeFile(t, "sa.json", testSA(t, ts.URL))
+
+	var b strings.Builder
+	for i := range n {
+		fmt.Fprintf(&b, "  vx%d:\n    type: vertex\n    project: test-project\n    credentials_file: %s\n    region: global\n", i, sa)
+	}
+	registry, err := loadProviders(t, b.String())
+	if err != nil {
+		t.Fatalf("registerProviders: %v", err)
+	}
+	if got := peak.Load(); got != n {
+		t.Errorf("peak concurrent token fetches = %d, want %d", got, n)
+	}
+	for i := range n {
+		if _, err := registry.Get(fmt.Sprintf("vx%d", i)); err != nil {
+			t.Errorf("vx%d not registered: %v", i, err)
+		}
+	}
+}
+
+// Every failed vertex provider is reported, and none is registered.
+func TestVertexFailuresAllReported(t *testing.T) {
+	ts := newTokenServer(t)
+	sa := writeFile(t, "sa.json", testSA(t, ts.URL))
+	registry, err := loadProviders(t, fmt.Sprintf(`
+  vx-good:
+    type: vertex
+    project: test-project
+    credentials_file: %[1]s
+    region: global
+  vx-a:
+    type: vertex
+    credentials_file: %[1]s
+    region: global
+  vx-b:
+    type: vertex
+    project: test-project
+    credentials_file: %[1]s
+`, sa))
+	if err == nil {
+		t.Fatal("registerProviders succeeded")
+	}
+	for _, want := range []string{`"vx-a"`, `"vx-b"`} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not name %s", err, want)
+		}
+	}
+	if _, err := registry.Get("vx-good"); err == nil {
+		t.Error("vx-good registered although startup failed")
 	}
 }
 

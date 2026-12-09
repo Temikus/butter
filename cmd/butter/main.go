@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -10,7 +11,9 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -256,21 +259,71 @@ func main() { //nolint:gocyclo // composition root: wires config, providers, plu
 }
 
 // registerProviders builds every configured provider. It returns the ones
-// holding background work, for Close at shutdown; on error it has closed them.
-func registerProviders(registry *provider.Registry, providers map[string]config.ProviderConfig, httpClient *http.Client, logger *slog.Logger) (closers []io.Closer, err error) { //nolint:gocyclo // one case per provider type
-	defer func() {
-		if err != nil {
-			for _, c := range closers {
-				_ = c.Close()
-			}
-			closers = nil
+// holding background work, for Close at shutdown. On error it registers no
+// vertex provider and has closed the ones it built.
+func registerProviders(registry *provider.Registry, providers map[string]config.ProviderConfig, httpClient *http.Client, logger *slog.Logger) ([]io.Closer, error) {
+	// vertex.New waits up to 10s for a first token, so start every vertex
+	// build now and wait once, after the other providers.
+	waitVertex := startVertexBuilds(providers, httpClient, logger)
+	errs := []error{registerOthers(registry, providers, httpClient, logger)}
+	builds := waitVertex()
+	closers := make([]io.Closer, 0, len(builds))
+	for _, b := range builds {
+		if b.err != nil {
+			errs = append(errs, b.err)
+			continue
 		}
-	}()
+		closers = append(closers, b.p)
+	}
+	if err := errors.Join(errs...); err != nil {
+		for _, c := range closers {
+			_ = c.Close()
+		}
+		return nil, err
+	}
+	for _, b := range builds {
+		registry.Register(b.p)
+	}
+	return closers, nil
+}
+
+type vertexBuild struct {
+	p   *vertex.Provider
+	err error
+}
+
+// startVertexBuilds runs newVertexProvider for every vertex entry at once.
+// The returned func waits for all of them and gives results in name order.
+func startVertexBuilds(providers map[string]config.ProviderConfig, httpClient *http.Client, logger *slog.Logger) func() []vertexBuild {
+	var names []string
+	for name, provCfg := range providers {
+		if providerType(name, provCfg) == "vertex" {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	builds := make([]vertexBuild, len(names))
+	var wg sync.WaitGroup
+	for i, name := range names {
+		provCfg := providers[name]
+		wg.Go(func() {
+			builds[i].p, builds[i].err = newVertexProvider(name, provCfg, httpClient, logger)
+		})
+	}
+	return func() []vertexBuild {
+		wg.Wait()
+		return builds
+	}
+}
+
+// registerOthers registers every provider but vertex, which
+// startVertexBuilds builds.
+func registerOthers(registry *provider.Registry, providers map[string]config.ProviderConfig, httpClient *http.Client, logger *slog.Logger) error { //nolint:gocyclo // one case per provider type
 	for name, provCfg := range providers {
 		typ := providerType(name, provCfg)
 		// These providers report a fixed Name(), which is their registry key.
 		if fixedNameProviders[typ] && name != typ {
-			return closers, fmt.Errorf("provider %q: type %q must be named %q", name, typ, typ)
+			return fmt.Errorf("provider %q: type %q must be named %q", name, typ, typ)
 		}
 		switch typ {
 		case "openrouter":
@@ -301,29 +354,23 @@ func registerProviders(registry *provider.Registry, providers map[string]config.
 			}
 			awsCfg, err := awsconfig.LoadDefaultConfig(context.Background(), opts...)
 			if err != nil {
-				return closers, fmt.Errorf("provider %q: loading AWS config: %w", name, err)
+				return fmt.Errorf("provider %q: loading AWS config: %w", name, err)
 			}
 			registry.Register(bedrock.New(awsCfg, provCfg.ModelMap))
 		case "azureopenai":
 			if provCfg.APIVersion == "" {
-				return closers, fmt.Errorf("provider %q: azureopenai requires api_version", name)
+				return fmt.Errorf("provider %q: azureopenai requires api_version", name)
 			}
 			registry.Register(azureopenai.New(name, provCfg.BaseURL, provCfg.APIVersion, httpClient))
-		case "vertex":
-			p, err := newVertexProvider(name, provCfg, httpClient, logger)
-			if err != nil {
-				return closers, err
-			}
-			closers = append(closers, p)
-			registry.Register(p)
+		case "vertex": // built by startVertexBuilds
 		default:
 			if provCfg.Type != "" {
-				return closers, fmt.Errorf("provider %q: unknown type %q", name, provCfg.Type)
+				return fmt.Errorf("provider %q: unknown type %q", name, provCfg.Type)
 			}
 			logger.Warn("unknown provider, skipping", "provider", name)
 		}
 	}
-	return closers, nil
+	return nil
 }
 
 var fixedNameProviders = map[string]bool{
@@ -351,6 +398,9 @@ func newVertexProvider(name string, provCfg config.ProviderConfig, httpClient *h
 	}
 	if provCfg.CredentialMode == "passthrough" {
 		return nil, fmt.Errorf("vertex provider %q: credential_mode passthrough is not supported", name)
+	}
+	if len(provCfg.Keys) > 0 {
+		return nil, fmt.Errorf("vertex provider %q: keys are not supported; the service-account credential authenticates", name)
 	}
 	safety, err := safetyJSON(provCfg.SafetySettings)
 	if err != nil {
