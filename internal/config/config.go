@@ -132,7 +132,8 @@ const (
 
 type ProviderConfig struct {
 	// Type selects the implementation. Empty means the provider name is the
-	// type, so "vertex-fallbacks" needs type: vertex.
+	// type, so "vertex-fallbacks" needs type: vertex. A name starting with
+	// "azureopenai" means azureopenai, so "azureopenai-east" needs no type.
 	Type           string            `yaml:"type,omitempty"`
 	BaseURL        string            `yaml:"base_url"`
 	Keys           []KeyConfig       `yaml:"keys"`
@@ -142,9 +143,10 @@ type ProviderConfig struct {
 	ModelMap       map[string]string `yaml:"model_map,omitempty"`       // Anthropic→Bedrock model ID overrides
 	APIVersion     string            `yaml:"api_version,omitempty"`     // API version query param (Azure OpenAI)
 
-	// Vertex AI fields. CredentialsEnv names a variable read at startup; it
-	// is not ${VAR} expanded, because raw JSON expanded into YAML parses as
-	// a map. Set exactly one of CredentialsEnv and CredentialsFile.
+	// Vertex AI fields. CredentialsEnv takes a variable's name, read at
+	// startup. Do not write ${VAR} there: Load expands it, and key JSON
+	// expanded into YAML fails to parse. Set exactly one of CredentialsEnv
+	// and CredentialsFile.
 	Project             string                 `yaml:"project,omitempty"`
 	CredentialsEnv      string                 `yaml:"credentials_env,omitempty"`
 	CredentialsFile     string                 `yaml:"credentials_file,omitempty"`

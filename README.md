@@ -58,7 +58,7 @@ Your App ──▶ Butter ──▶ OpenAI / Anthropic / Bedrock / Gemini / Groq
 ### Prerequisites
 
 - Go 1.26+
-- An API key for a supported provider ([OpenAI](https://platform.openai.com/), [Anthropic](https://console.anthropic.com/), [AWS Bedrock](https://aws.amazon.com/bedrock/), [Azure OpenAI](https://azure.microsoft.com/en-us/products/ai-services/openai-service), [Google Gemini](https://ai.google.dev/), [Google Cloud Vertex AI](https://cloud.google.com/vertex-ai) (service account), [OpenRouter](https://openrouter.ai/), [Groq](https://console.groq.com/), [Mistral](https://console.mistral.ai/), [Together.ai](https://api.together.xyz/), [Fireworks](https://fireworks.ai/), [Perplexity](https://www.perplexity.ai/), or any OpenAI-compatible API)
+- Credentials for a supported provider, usually an API key ([OpenAI](https://platform.openai.com/), [Anthropic](https://console.anthropic.com/), [AWS Bedrock](https://aws.amazon.com/bedrock/), [Azure OpenAI](https://azure.microsoft.com/en-us/products/ai-services/openai-service), [Google Gemini](https://ai.google.dev/), [Google Cloud Vertex AI](https://cloud.google.com/vertex-ai) (a service-account key, not an API key), [OpenRouter](https://openrouter.ai/), [Groq](https://console.groq.com/), [Mistral](https://console.mistral.ai/), [Together.ai](https://api.together.xyz/), [Fireworks](https://fireworks.ai/), [Perplexity](https://www.perplexity.ai/), or any OpenAI-compatible API)
 
 ### 1. Install
 
@@ -274,7 +274,10 @@ providers:
     credentials_file: /etc/butter/fallbacks-sa.json
     region: global
     models:
-      gemini-flash-team-a: {id: gemini-3.5-flash}
+      gemini-flash-team-a:
+        id: gemini-3.5-flash
+        safety_settings:                  # same default on every leg of the route
+          - {category: HARM_CATEGORY_HARASSMENT, method: SEVERITY, threshold: BLOCK_LOW_AND_ABOVE}
       claude-sonnet-team-a: {id: claude-sonnet-4-6, region: us-east5}
 
 routing:
@@ -283,6 +286,8 @@ routing:
       providers: [vertex-team-a, vertex-fallbacks]
     claude-sonnet-team-a:
       providers: [vertex-team-a, vertex-fallbacks]
+    embed-team-a:
+      providers: [vertex-team-a]
 ```
 
 | Field | Where | Meaning |
@@ -304,11 +309,11 @@ An alias value replaces the provider value; lists are not merged, and an empty l
 
 Clients send the alias as `model`. Each provider in the alias's route maps it to its own upstream model and region, so failover moves the call to the next project. A route can also list a non-Vertex provider that accepts the alias name, such as Bedrock with a `model_map` entry for it.
 
-A vertex provider serves only its listed aliases. Any other model name gets a 404 with no upstream call, also when the client names the provider in the request's `provider` field.
+A vertex provider serves only its listed aliases. Unless `allow_unlisted_models` is on, any other model name gets a 404 with no upstream call, also when the client names the provider in the request's `provider` field.
 
 Cost isolation comes from the route: an alias routes to one team's project, so its spend lands there. Scope each consumer's app key to its aliases with `allowed_models`. Keep `allowed_providers` out of consumer keys, so provider names stay internal and can change. A second project in a route is billed whenever failover reaches it, so list only projects that may carry that team's spend.
 
-Responses carry Google's `model` value, not the alias, because the body is relayed as bytes. Metrics and the cache key use the alias. `/v1/models` lists an alias only when it has a route under `routing.models`.
+Chat and Claude responses carry Google's `model` value, not the alias, because the body is relayed as bytes. Embeddings responses are translated and carry the alias. Metrics and the cache key use the alias. `/v1/models` lists an alias only when it has a route under `routing.models`.
 
 ### Credentials
 
@@ -329,7 +334,7 @@ Vertex providers start concurrently, so startup waits at most one 10 s token fet
 | `us`, `eu` (multi-region) | `aiplatform.us.rep.googleapis.com`, `aiplatform.eu.rep.googleapis.com` |
 | any other, e.g. `us-central1` | `{region}-aiplatform.googleapis.com` |
 
-Models differ by location; check Google's location list for each one. Embedding models are not served on `us` or `eu`. Anthropic's docs say regional locations such as `us-east5` serve Claude models up to Sonnet 4.6, and newer ones only on `global`, `us` or `eu`. We have not confirmed this. Butter does not check either at startup. A model missing from a location returns Google's 404, which fails over only when 404 is in `retry_on`.
+Models differ by location; check Google's location list for each one. In our live test, `text-embedding-005` and `gemini-embedding-001` returned 404 on `us`; we expect the same on `eu` but have not tested it. Anthropic's docs say regional locations such as `us-east5` serve Claude models up to Sonnet 4.6, and newer ones only on `global`, `us` or `eu`. We have not confirmed this. Butter does not check either at startup. A model missing from a location returns Google's 404, which fails over only when 404 is in `retry_on`.
 
 ### Safety settings
 
