@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/temikus/butter/internal/appkey"
 	"github.com/temikus/butter/internal/provider/vertex"
@@ -76,12 +77,19 @@ func vendKey(t testing.TB, butterURL string) string {
 		t.Fatalf("vend: %v", err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("vend status = %d: %s", resp.StatusCode, b)
+	}
 	var snap appkey.UsageSnapshot
 	if err := json.NewDecoder(resp.Body).Decode(&snap); err != nil {
 		t.Fatalf("decoding vend response: %v", err)
 	}
 	return snap.Key
 }
+
+// testClient bounds each call, so a hung response fails the test quickly.
+var testClient = &http.Client{Timeout: 30 * time.Second}
 
 // post sends body to path with headers and returns the status and the
 // whole response body.
@@ -97,7 +105,7 @@ func post(t testing.TB, url, body string, headers http.Header) (int, []byte) {
 			req.Header.Add(k, v)
 		}
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := testClient.Do(req)
 	if err != nil {
 		t.Fatalf("POST %s: %v", url, err)
 	}

@@ -544,14 +544,17 @@ func writeVertexSA(t testing.TB, tokenURL string) string {
 // vertexToken is the access token mockVertexToken issues.
 const vertexToken = "mock-vertex-access-token-0123456789"
 
-// mockVertexToken is an OAuth token endpoint. It requires a JWT assertion
-// and counts fetches.
+// mockVertexToken is an OAuth token endpoint. It requires the JWT-bearer
+// grant and a three-part assertion, and counts fetches. It does not check
+// the signature.
 func mockVertexToken(t testing.TB) (*httptest.Server, *atomic.Int32) {
 	t.Helper()
 	var hits atomic.Int32
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
-		if err := r.ParseForm(); err != nil || r.PostForm.Get("assertion") == "" {
+		if err := r.ParseForm(); err != nil ||
+			r.PostForm.Get("grant_type") != "urn:ietf:params:oauth:grant-type:jwt-bearer" ||
+			len(strings.Split(r.PostForm.Get("assertion"), ".")) != 3 {
 			http.Error(w, `{"error":"invalid_request"}`, http.StatusBadRequest)
 			return
 		}

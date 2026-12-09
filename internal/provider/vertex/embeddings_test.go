@@ -84,6 +84,17 @@ func TestEmbeddingsStringInput(t *testing.T) {
 	jsonEqual(t, resp.RawBody, `{"object":"list","model":"embed","data":[{"object":"embedding","index":0,"embedding":[0.5,-0.25]}],"usage":{"prompt_tokens":3,"total_tokens":3}}`)
 }
 
+func TestEmbeddingsAliasDropsDimensions(t *testing.T) {
+	up := newChatUpstream(t, http.StatusOK, "application/json", predictReply([]string{"[0.5]"}, []int{1}))
+	p := geminiProvider(t, up, embedModels)
+
+	if _, err := p.Embeddings(context.Background(), embedReq("embed-nodims", `{"model":"embed-nodims","input":"a","dimensions":64}`)); err != nil {
+		t.Fatalf("Embeddings: %v", err)
+	}
+	_, body := up.last(t)
+	jsonEqual(t, body, `{"instances":[{"content":"a"}]}`)
+}
+
 // TestEmbeddingsArrayOneCall uses a live T0 body: 2 inputs, 256 dimensions.
 func TestEmbeddingsArrayOneCall(t *testing.T) {
 	reply := fixture(t, "embed-gemini-embedding-001.json")

@@ -501,7 +501,7 @@ providers:
 	}
 }
 
-func TestCredentialsEnvIsNotExpanded(t *testing.T) {
+func TestCredentialsEnvTakesVariableName(t *testing.T) {
 	t.Setenv("TEST_VERTEX_SA", `{"type":"service_account"}`)
 	path := writeTestConfig(t, `
 providers:
@@ -515,6 +515,17 @@ providers:
 	}
 	if got := cfg.Providers["vertex"].CredentialsEnv; got != "TEST_VERTEX_SA" {
 		t.Errorf("credentials_env = %q, want the variable name", got)
+	}
+
+	// ${VAR} there is expanded like anywhere else, and key JSON breaks the YAML.
+	path = writeTestConfig(t, `
+providers:
+  vertex:
+    type: vertex
+    credentials_env: ${TEST_VERTEX_SA}
+`)
+	if _, err := Load(path); err == nil {
+		t.Error("Load accepted ${VAR} expanding to key JSON in credentials_env")
 	}
 }
 

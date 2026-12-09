@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -104,7 +105,21 @@ func TestTypeBeatsName(t *testing.T) {
   vertex-fallbacks:
     type: vertex
     project: test-project
-    credentials_file: %s
+    credentials_file: %[1]s
+    region: global
+    models:
+      gemini-flash: {id: gemini-3.5-flash}
+  openai:
+    type: vertex
+    project: test-project
+    credentials_file: %[1]s
+    region: global
+    models:
+      gemini-flash: {id: gemini-3.5-flash}
+  azureopenai-x:
+    type: vertex
+    project: test-project
+    credentials_file: %[1]s
     region: global
     models:
       gemini-flash: {id: gemini-3.5-flash}
@@ -112,12 +127,15 @@ func TestTypeBeatsName(t *testing.T) {
 	if err != nil {
 		t.Fatalf("registerProviders: %v", err)
 	}
-	p, err := registry.Get("vertex-fallbacks")
-	if err != nil {
-		t.Fatalf("Get: %v", err)
-	}
-	if _, ok := p.(*vertex.Provider); !ok {
-		t.Fatalf("provider is %T, want *vertex.Provider", p)
+	// openai and azureopenai-x would pick their own types without type:.
+	for _, name := range []string{"vertex-fallbacks", "openai", "azureopenai-x"} {
+		p, err := registry.Get(name)
+		if err != nil {
+			t.Fatalf("Get(%q): %v", name, err)
+		}
+		if _, ok := p.(*vertex.Provider); !ok {
+			t.Errorf("provider %q is %T, want *vertex.Provider", name, p)
+		}
 	}
 	if ts.hits.Load() == 0 {
 		t.Error("no token fetch at startup")
@@ -287,11 +305,25 @@ func TestVertexStartupFailures(t *testing.T) {
 func TestVertexCredentialsEnvAndSafety(t *testing.T) {
 	ts := newTokenServer(t)
 	t.Setenv("BUTTER_T5_SA", string(testSA(t, ts.URL)))
-	_, err := loadProviders(t, `
+	var mu sync.Mutex
+	var gotPath, gotBody string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		gotPath, gotBody = r.URL.Path, string(b)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"predictions":[{"embeddings":{"values":[0.5],"statistics":{"token_count":1}}}]}`))
+	}))
+	t.Cleanup(up.Close)
+	last := func() (string, string) { mu.Lock(); defer mu.Unlock(); return gotPath, gotBody }
+
+	registry, err := loadProviders(t, `
   vx:
     type: vertex
     project: test-project
     credentials_env: BUTTER_T5_SA
+    base_url: `+up.URL+`
     region: us
     safety_settings_mode: enforce
     safety_settings:
@@ -306,6 +338,33 @@ func TestVertexCredentialsEnvAndSafety(t *testing.T) {
 	}
 	if ts.hits.Load() == 0 {
 		t.Error("credentials_env did not reach the token endpoint")
+	}
+	p, err := registry.Get("vx")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	vp, ok := p.(*vertex.Provider)
+	if !ok {
+		t.Fatalf("provider is %T, want *vertex.Provider", p)
+	}
+
+	// The alias region wins over the provider's us.
+	if _, err := vp.Embeddings(context.Background(), &provider.EmbeddingRequest{Model: "embed", RawBody: []byte(`{"input":"a"}`)}); err != nil {
+		t.Fatalf("Embeddings: %v", err)
+	}
+	if path, _ := last(); !strings.Contains(path, "/locations/us-central1/publishers/google/models/text-embedding-005:predict") {
+		t.Errorf("embed path = %s", path)
+	}
+
+	// Provider region, enforced safety settings and drop_params reach the chat body.
+	body := `{"model":"gemini-flash","messages":[],"encoding_format":"float","safety_settings":[{"category":"X","threshold":"BLOCK_NONE"}]}`
+	_, _ = vp.ChatCompletion(context.Background(), &provider.ChatRequest{Model: "gemini-flash", RawBody: []byte(body)})
+	path, got := last()
+	if !strings.Contains(path, "/locations/us/endpoints/openapi/chat/completions") {
+		t.Errorf("chat path = %s", path)
+	}
+	if !strings.Contains(got, "BLOCK_LOW_AND_ABOVE") || strings.Contains(got, "BLOCK_NONE") || strings.Contains(got, "encoding_format") {
+		t.Errorf("chat body = %s", got)
 	}
 }
 

@@ -605,7 +605,7 @@ func BenchmarkPrepareClaudeBody(b *testing.B) {
 func TestPrepareClaudeEscapedModel(t *testing.T) {
 	ts := newTokenServer(t)
 	p := newTestProvider(t, claudeConfig(t, ts, "http://vertex.test"))
-	url, out, err := p.prepareClaude([]byte(`{"model":"claude-coach","stream":true,"max_tokens":1,"messages":[]}`))
+	url, out, err := p.prepareClaude([]byte(`{"model":"claude-\u0063oach","stream":true,"max_tokens":1,"messages":[]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
