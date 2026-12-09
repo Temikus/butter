@@ -3,9 +3,12 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 func writeTestConfig(t *testing.T, content string) string {
@@ -428,5 +431,121 @@ wasm_plugins:
 	}
 	if got := cfg.WASMPlugins[2].MaxPages; got != -1 {
 		t.Errorf("unbounded: max_pages = %d, want -1", got)
+	}
+}
+
+func TestVertexProviderFields(t *testing.T) {
+	path := writeTestConfig(t, `
+providers:
+  vertex-fallbacks:
+    type: vertex
+    project: test-project
+    credentials_env: TEST_VERTEX_SA
+    region: global
+    base_url: http://127.0.0.1:1
+    safety_settings:
+      - {category: HARM_CATEGORY_HARASSMENT, method: SEVERITY, threshold: BLOCK_LOW_AND_ABOVE}
+    safety_settings_mode: enforce
+    drop_params: [encoding_format]
+    allow_unlisted_models: true
+    models:
+      gemini-flash:
+        id: gemini-3.5-flash
+        region: us
+        safety_settings: []
+        safety_settings_mode: default
+        drop_params: [logit_bias, metadata]
+      claude-sonnet:
+        id: anthropic/claude-sonnet-4-6
+  vertex-files:
+    type: vertex
+    project: other
+    credentials_file: /etc/butter/sa.json
+    region: us-central1
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	v := cfg.Providers["vertex-fallbacks"]
+	if v.Type != "vertex" || v.Project != "test-project" || v.CredentialsEnv != "TEST_VERTEX_SA" ||
+		v.Region != "global" || v.BaseURL != "http://127.0.0.1:1" || v.SafetySettingsMode != "enforce" ||
+		!v.AllowUnlistedModels {
+		t.Errorf("scalar fields not parsed: %+v", v)
+	}
+	if len(v.SafetySettings) != 1 || v.SafetySettings[0]["method"] != "SEVERITY" || v.SafetySettings[0]["threshold"] != "BLOCK_LOW_AND_ABOVE" {
+		t.Errorf("safety_settings = %v", v.SafetySettings)
+	}
+	if strings.Join(v.DropParams, ",") != "encoding_format" {
+		t.Errorf("drop_params = %v", v.DropParams)
+	}
+	g, ok := v.Models["gemini-flash"]
+	if !ok {
+		t.Fatalf("models = %v", v.Models)
+	}
+	if g.ID != "gemini-3.5-flash" || g.Region != "us" || g.SafetySettingsMode != "default" ||
+		strings.Join(g.DropParams, ",") != "logit_bias,metadata" {
+		t.Errorf("alias fields not parsed: %+v", g)
+	}
+	// An explicit empty list clears the provider value; an absent one inherits it.
+	if g.SafetySettings == nil || len(g.SafetySettings) != 0 {
+		t.Errorf("explicit empty safety_settings = %#v, want empty non-nil", g.SafetySettings)
+	}
+	c := v.Models["claude-sonnet"]
+	if c.ID != "anthropic/claude-sonnet-4-6" || c.SafetySettings != nil || c.DropParams != nil {
+		t.Errorf("absent alias fields must stay nil: %+v", c)
+	}
+	if f := cfg.Providers["vertex-files"]; f.CredentialsFile != "/etc/butter/sa.json" || f.CredentialsEnv != "" {
+		t.Errorf("credentials_file not parsed: %+v", f)
+	}
+}
+
+func TestCredentialsEnvIsNotExpanded(t *testing.T) {
+	t.Setenv("TEST_VERTEX_SA", `{"type":"service_account"}`)
+	path := writeTestConfig(t, `
+providers:
+  vertex:
+    type: vertex
+    credentials_env: TEST_VERTEX_SA
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got := cfg.Providers["vertex"].CredentialsEnv; got != "TEST_VERTEX_SA" {
+		t.Errorf("credentials_env = %q, want the variable name", got)
+	}
+}
+
+func TestNonVertexProviderUnchanged(t *testing.T) {
+	path := writeTestConfig(t, `
+providers:
+  openai:
+    base_url: https://api.openai.com/v1
+    keys:
+      - key: sk-test
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	want := ProviderConfig{
+		BaseURL:        "https://api.openai.com/v1",
+		Keys:           []KeyConfig{{Key: "sk-test", Weight: 1}},
+		CredentialMode: "stored",
+	}
+	if got := cfg.Providers["openai"]; !reflect.DeepEqual(got, want) {
+		t.Errorf("provider = %+v, want %+v", got, want)
+	}
+
+	out, err := yaml.Marshal(cfg.Providers["openai"])
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	for _, key := range []string{"type", "project", "credentials_env", "credentials_file", "models", "safety_settings", "drop_params", "allow_unlisted_models"} {
+		if strings.Contains(string(out), key+":") {
+			t.Errorf("non-vertex provider marshals %q:\n%s", key, out)
+		}
 	}
 }

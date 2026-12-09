@@ -131,13 +131,38 @@ const (
 )
 
 type ProviderConfig struct {
+	// Type selects the implementation. Empty means the provider name is the
+	// type, so "vertex-fallbacks" needs type: vertex.
+	Type           string            `yaml:"type,omitempty"`
 	BaseURL        string            `yaml:"base_url"`
 	Keys           []KeyConfig       `yaml:"keys"`
 	CredentialMode string            `yaml:"credential_mode,omitempty"` // "stored" (default) | "passthrough"
-	Region         string            `yaml:"region,omitempty"`          // AWS region (Bedrock)
+	Region         string            `yaml:"region,omitempty"`          // AWS region (Bedrock); default location (Vertex)
 	AWSProfile     string            `yaml:"aws_profile,omitempty"`     // AWS shared config profile (Bedrock)
 	ModelMap       map[string]string `yaml:"model_map,omitempty"`       // Anthropic→Bedrock model ID overrides
 	APIVersion     string            `yaml:"api_version,omitempty"`     // API version query param (Azure OpenAI)
+
+	// Vertex AI fields. CredentialsEnv names a variable read at startup; it
+	// is not ${VAR} expanded, because raw JSON expanded into YAML parses as
+	// a map. Set exactly one of CredentialsEnv and CredentialsFile.
+	Project             string                 `yaml:"project,omitempty"`
+	CredentialsEnv      string                 `yaml:"credentials_env,omitempty"`
+	CredentialsFile     string                 `yaml:"credentials_file,omitempty"`
+	Models              map[string]VertexModel `yaml:"models,omitempty"` // by client-facing alias
+	SafetySettings      []map[string]any       `yaml:"safety_settings,omitempty"`
+	SafetySettingsMode  string                 `yaml:"safety_settings_mode,omitempty"` // "default" | "enforce"
+	DropParams          []string               `yaml:"drop_params,omitempty"`
+	AllowUnlistedModels bool                   `yaml:"allow_unlisted_models,omitempty"`
+}
+
+// VertexModel is one alias of a Vertex provider. An absent field inherits
+// the provider value; a set one replaces it, so an empty list clears it.
+type VertexModel struct {
+	ID                 string           `yaml:"id"` // upstream model, optionally "publisher/model"
+	Region             string           `yaml:"region,omitempty"`
+	SafetySettings     []map[string]any `yaml:"safety_settings,omitempty"`
+	SafetySettingsMode string           `yaml:"safety_settings_mode,omitempty"`
+	DropParams         []string         `yaml:"drop_params,omitempty"`
 }
 
 type KeyConfig struct {
