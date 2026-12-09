@@ -103,7 +103,7 @@ providers:
   #   credentials_env: GCP_SA_TEAM_A        # the variable's name, not its value; it holds SA JSON or a path
   #   # credentials_file: /etc/butter/team-a-sa.json   # or a file; set exactly one
   #   region: global                        # default location: global, us, eu or a region
-  #   # credential_mode and model_map are not supported for vertex
+  #   # keys, credential_mode and model_map are not supported for vertex
   #   models:
   #     gemini-flash-team-a:
   #       id: gemini-3.5-flash
