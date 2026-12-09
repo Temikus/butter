@@ -167,10 +167,10 @@ func TestNewValidation(t *testing.T) {
 		{"not json", func(c *Config) { c.CredentialsFile = notJSON }, "credentials"},
 		{"authorized_user refused", func(c *Config) { c.CredentialsFile = userJSON }, "service_account"},
 		{"bad private key", func(c *Config) { c.CredentialsFile = badKey }, "private key"},
-		{"alias without id", func(c *Config) { c.Models = map[string]ModelConfig{"a": {}} }, "id"},
-		{"alias bad publisher form", func(c *Config) { c.Models = map[string]ModelConfig{"a": {ID: "/x"}} }, "id"},
-		{"alias id with path segments", func(c *Config) { c.Models = map[string]ModelConfig{"a": {ID: "google/x/../../y"}} }, "id"},
-		{"alias id with query", func(c *Config) { c.Models = map[string]ModelConfig{"a": {ID: "anthropic/x:rawPredict?alt=sse#"}} }, "id"},
+		{"alias without id", func(c *Config) { c.Models = map[string]ModelConfig{"a": {}} }, "publisher/model"},
+		{"alias bad publisher form", func(c *Config) { c.Models = map[string]ModelConfig{"a": {ID: "/x"}} }, "publisher/model"},
+		{"alias id with path segments", func(c *Config) { c.Models = map[string]ModelConfig{"a": {ID: "google/x/../../y"}} }, "publisher/model"},
+		{"alias id with query", func(c *Config) { c.Models = map[string]ModelConfig{"a": {ID: "anthropic/x:rawPredict?alt=sse#"}} }, "publisher/model"},
 		{"unknown safety mode", func(c *Config) { c.SafetySettingsMode = "strict" }, "safety_settings_mode"},
 		{"unknown alias safety mode", func(c *Config) {
 			c.Models = map[string]ModelConfig{"a": {ID: "g", SafetySettingsMode: "strict"}}
@@ -191,6 +191,10 @@ func TestNewValidation(t *testing.T) {
 			c.Models = map[string]ModelConfig{"a": {ID: "g", SafetySettings: json.RawMessage(`"x"`)}}
 		}, "safety_settings"},
 		{"bad base url", func(c *Config) { c.BaseURL = "://bad" }, "base_url"},
+		{"base url with query", func(c *Config) { c.BaseURL = "http://mock.test?route=x" }, "base_url"},
+		{"base url with path", func(c *Config) { c.BaseURL = "http://mock.test/prefix" }, "base_url"},
+		{"base url with fragment", func(c *Config) { c.BaseURL = "http://mock.test#x" }, "base_url"},
+		{"base url with userinfo", func(c *Config) { c.BaseURL = "http://u:p@mock.test" }, "base_url"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -378,7 +382,11 @@ func TestTokenNeverInErrorsOrLogs(t *testing.T) {
 	errs = append(errs, err)
 	_, err = p.Passthrough(context.Background(), http.MethodGet, "/x", nil, http.Header{})
 	errs = append(errs, err)
-	waitFor(t, func() bool { return ts.hits.Load() >= 2 })
+	waitFor(t, func() bool {
+		logMu.Lock()
+		defer logMu.Unlock()
+		return strings.Contains(logBuf.String(), "vertex token fetch failed")
+	})
 
 	for i, e := range errs {
 		if e == nil {

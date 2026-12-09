@@ -117,8 +117,9 @@ func checkConfig(cfg Config) error {
 	}
 	if cfg.BaseURL != "" {
 		u, err := url.Parse(cfg.BaseURL)
-		if err != nil || u.Scheme == "" || u.Host == "" {
-			return fmt.Errorf("base_url %q must be an absolute URL", cfg.BaseURL)
+		if err != nil || u.Scheme == "" || u.Host == "" || u.User != nil ||
+			(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.ForceQuery {
+			return fmt.Errorf("base_url %q must be a scheme and host only", cfg.BaseURL)
 		}
 	}
 	return nil
