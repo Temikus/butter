@@ -267,7 +267,6 @@ providers:
       embed-team-a:
         id: text-embedding-005
         region: us-central1
-        drop_params: [encoding_format]
 
   vertex-fallbacks:
     type: vertex
@@ -288,14 +287,14 @@ routing:
 
 | Field | Where | Meaning |
 |---|---|---|
-| `type` | provider | `vertex`. Required, because the name does not set the type. |
+| `type` | provider | `vertex`. Needed unless the entry is named `vertex`; the name sets the type only when it matches one. |
 | `project` | provider | Google Cloud project ID. Required. |
 | `credentials_env`, `credentials_file` | provider | Set exactly one. See [Credentials](#credentials). |
 | `region` | provider, alias | Location. Required on the provider; an alias value overrides it. See [Regions](#regions). |
 | `models` | provider | Aliases. `id` is the upstream model: `publisher/model`, or a bare name, where `claude-*` means `anthropic` and anything else `google`. |
 | `safety_settings` | provider, alias | Gemini safety settings, passed to Google as written. |
 | `safety_settings_mode` | provider, alias | `default` or `enforce`. See [Safety settings](#safety-settings). |
-| `drop_params` | provider, alias | Top-level request fields removed before the call. |
+| `drop_params` | provider, alias | Top-level request fields removed before the call. Embeddings send only `input` and `dimensions`, so there only `dimensions` can be dropped. |
 | `allow_unlisted_models` | provider | Serve model names not under `models`, with the provider-level settings. Off by default. For an unlisted Claude name, a trailing `-YYYYMMDD` becomes `@YYYYMMDD`. |
 | `base_url` | provider | Replaces the scheme and host of every Vertex URL. For tests against a mock. |
 
@@ -309,7 +308,7 @@ A vertex provider serves only its listed aliases. Any other model name gets a 40
 
 Cost isolation comes from the route: an alias routes to one team's project, so its spend lands there. Scope each consumer's app key to its aliases with `allowed_models`. Keep `allowed_providers` out of consumer keys, so provider names stay internal and can change. A second project in a route is billed whenever failover reaches it, so list only projects that may carry that team's spend.
 
-Responses carry Google's `model` value, not the alias, because the body is relayed as bytes. `/v1/models`, metrics and the cache key use the alias.
+Responses carry Google's `model` value, not the alias, because the body is relayed as bytes. Metrics and the cache key use the alias. `/v1/models` lists an alias only when it has a route under `routing.models`.
 
 ### Credentials
 
@@ -330,7 +329,7 @@ Vertex providers start concurrently, so startup waits at most one 10 s token fet
 | `us`, `eu` (multi-region) | `aiplatform.us.rep.googleapis.com`, `aiplatform.eu.rep.googleapis.com` |
 | any other, e.g. `us-central1` | `{region}-aiplatform.googleapis.com` |
 
-Models differ by location; check Google's location list for each one. Embedding models are not served on `us` or `eu`. Anthropic's docs say regional locations such as `us-east5` serve Claude models up to Sonnet 4.6; newer Claude models need `global`, `us` or `eu`. Butter does not check either at startup. A model missing from a location returns Google's 404, which fails over only when 404 is in `retry_on`.
+Models differ by location; check Google's location list for each one. Embedding models are not served on `us` or `eu`. Anthropic's docs say regional locations such as `us-east5` serve Claude models up to Sonnet 4.6, and newer ones only on `global`, `us` or `eu`. We have not confirmed this. Butter does not check either at startup. A model missing from a location returns Google's 404, which fails over only when 404 is in `retry_on`.
 
 ### Safety settings
 
