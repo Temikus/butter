@@ -84,24 +84,9 @@ func buildPredictBody(raw []byte, m *model) ([]byte, int, error) {
 		return nil, 0, badBody("must be a JSON object")
 	}
 
-	var inputs []json.RawMessage
-	switch {
-	case len(in.Input) > 0 && in.Input[0] == '"':
-		inputs = []json.RawMessage{in.Input}
-	case len(in.Input) > 0 && in.Input[0] == '[':
-		if err := json.Unmarshal(in.Input, &inputs); err != nil {
-			return nil, 0, badBody("input is not valid JSON")
-		}
-		if len(inputs) == 0 {
-			return nil, 0, badBody("input must not be an empty array")
-		}
-		for _, s := range inputs {
-			if len(s) == 0 || s[0] != '"' {
-				return nil, 0, badBody("input must be a string or an array of strings; Vertex does not take token arrays")
-			}
-		}
-	default:
-		return nil, 0, badBody("input must be a string or an array of strings; Vertex does not take token arrays")
+	inputs, err := splitInputs(in.Input)
+	if err != nil {
+		return nil, 0, err
 	}
 
 	dims := 0
@@ -133,6 +118,31 @@ func buildPredictBody(raw []byte, m *model) ([]byte, int, error) {
 	}
 	out = append(out, '}')
 	return out, len(inputs), nil
+}
+
+// splitInputs returns each input string as a raw JSON literal.
+func splitInputs(raw json.RawMessage) ([]json.RawMessage, error) {
+	const notStrings = "input must be a string or an array of strings; Vertex does not take token arrays"
+	switch {
+	case len(raw) > 0 && raw[0] == '"':
+		return []json.RawMessage{raw}, nil
+	case len(raw) > 0 && raw[0] == '[':
+		var inputs []json.RawMessage
+		if err := json.Unmarshal(raw, &inputs); err != nil {
+			return nil, badBody("input is not valid JSON")
+		}
+		if len(inputs) == 0 {
+			return nil, badBody("input must not be an empty array")
+		}
+		for _, s := range inputs {
+			if len(s) == 0 || s[0] != '"' {
+				return nil, badBody(notStrings)
+			}
+		}
+		return inputs, nil
+	default:
+		return nil, badBody(notStrings)
+	}
 }
 
 type predictResponse struct {

@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	tokenScope = "https://www.googleapis.com/auth/cloud-platform"
+	tokenScope = "https://www.googleapis.com/auth/cloud-platform" //nolint:gosec // G101: OAuth scope URL, not a credential. #nosec G101
 
 	// refreshMargin is how long before expiry a token is replaced.
 	refreshMargin = 5 * time.Minute
@@ -99,7 +99,7 @@ func newTokenSource(name string, load func() ([]byte, error), client *http.Clien
 		},
 		done: make(chan struct{}),
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(context.Background()) //nolint:gosec // G118: stored in ts.cancel and called by Close. #nosec G118
 	ts.cancel = cancel
 	ok := ts.refresh(ctx)
 	go ts.run(ctx, ok)
