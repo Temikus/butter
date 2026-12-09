@@ -69,3 +69,17 @@ func validLocation(loc string) bool {
 func (m *model) publisherURL(action string) string {
 	return m.loc.baseURL + "/publishers/" + m.publisher + "/models/" + m.id + ":" + action
 }
+
+// predictURL returns the rawPredict URL, or streamRawPredict when stream is
+// true, from the precomputed copy when there is one.
+func (m *model) predictURL(stream bool) string {
+	switch {
+	case stream && m.streamRawPredictURL != "":
+		return m.streamRawPredictURL
+	case stream:
+		return m.publisherURL("streamRawPredict")
+	case m.rawPredictURL != "":
+		return m.rawPredictURL
+	}
+	return m.publisherURL("rawPredict")
+}

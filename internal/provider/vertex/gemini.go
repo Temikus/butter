@@ -82,8 +82,7 @@ func rewriteChatBody(raw []byte, m *model) ([]byte, error) {
 	for _, k := range m.dropParams {
 		delete(fields, k)
 	}
-	// publisher and id are safe path segments, so they need no JSON escaping.
-	fields["model"] = json.RawMessage(`"` + m.publisher + "/" + m.id + `"`)
+	fields["model"] = m.modelLiteral()
 	if err := applySafety(fields, m); err != nil {
 		return nil, err
 	}
@@ -101,16 +100,14 @@ func applySafety(fields map[string]json.RawMessage, m *model) error {
 		return err
 	}
 
-	var settings json.RawMessage
+	// extraBody is settings already wrapped for a request without extra_body.
+	settings, extraBody := m.safety, m.safetyExtraBody
 	switch {
-	case m.safetyMode == SafetyModeEnforce:
-		settings = m.safety
+	case m.safetyMode == SafetyModeEnforce: // alias settings, whatever the request has
 	case !isNull(google["safety_settings"]):
 		return nil
 	case !isNull(top):
-		settings = top
-	default:
-		settings = m.safety
+		settings, extraBody = top, nil
 	}
 
 	if settings == nil {
@@ -121,7 +118,10 @@ func applySafety(fields map[string]json.RawMessage, m *model) error {
 	} else {
 		if extra == nil {
 			// No extra_body in the request, the common case: skip two map marshals.
-			fields["extra_body"] = slices.Concat([]byte(`{"google":{"safety_settings":`), settings, []byte(`}}`))
+			if extraBody == nil {
+				extraBody = wrapSafety(settings)
+			}
+			fields["extra_body"] = extraBody
 			return nil
 		}
 		if google == nil {
@@ -140,6 +140,11 @@ func applySafety(fields map[string]json.RawMessage, m *model) error {
 	}
 	fields["extra_body"] = e
 	return nil
+}
+
+// wrapSafety returns settings as a whole extra_body value.
+func wrapSafety(settings json.RawMessage) json.RawMessage {
+	return slices.Concat([]byte(`{"google":{"safety_settings":`), settings, []byte(`}}`))
 }
 
 // readExtraBody parses extra_body and extra_body.google. Absent or null
@@ -174,16 +179,33 @@ func badBody(msg string) error {
 // check keeps every other reply free of JSON parsing. Inside a JSON string
 // the quotes are escaped, so message text cannot match.
 var (
-	contentFilterToken = []byte(`"content_filter"`)
-	sseDataPrefix      = []byte("data: ")
-	blockedMessage     = json.RawMessage(`{"role":"assistant","content":null}`)
-	blockedDelta       = json.RawMessage(`{}`)
+	contentFilterWord = []byte("content_filter")
+	sseDataPrefix     = []byte("data: ")
+	blockedMessage    = json.RawMessage(`{"role":"assistant","content":null}`)
+	blockedDelta      = json.RawMessage(`{}`)
 )
+
+// hasContentFilter reports whether b contains "content_filter" with its
+// quotes. It searches for the bare word, which is faster than a needle that
+// starts with the common '"' byte, and then checks the quotes.
+func hasContentFilter(b []byte) bool {
+	for {
+		i := bytes.Index(b, contentFilterWord)
+		if i < 0 {
+			return false
+		}
+		end := i + len(contentFilterWord)
+		if i > 0 && b[i-1] == '"' && end < len(b) && b[end] == '"' {
+			return true
+		}
+		b = b[end:]
+	}
+}
 
 // patchBlockedMessage returns body, or a copy with message added to every
 // choice that lacks one when body contains "content_filter".
 func patchBlockedMessage(body []byte) []byte {
-	if !bytes.Contains(body, contentFilterToken) {
+	if !hasContentFilter(body) {
 		return body
 	}
 	if out, ok := fillChoices(body, "message", blockedMessage); ok {
@@ -194,7 +216,7 @@ func patchBlockedMessage(body []byte) []byte {
 
 // patchBlockedChunk does the same for one SSE "data: " line, adding delta.
 func patchBlockedChunk(chunk []byte) []byte {
-	if !bytes.Contains(chunk, contentFilterToken) {
+	if !hasContentFilter(chunk) {
 		return chunk
 	}
 	payload, ok := bytes.CutPrefix(chunk, sseDataPrefix)

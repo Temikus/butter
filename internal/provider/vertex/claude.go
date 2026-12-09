@@ -14,7 +14,8 @@ import (
 var _ provider.AnthropicNativeHandler = (*Provider)(nil)
 
 // claudeVersion is the anthropic_version Vertex requires in the body.
-const claudeVersion = `"vertex-2023-10-16"`
+// Shared by every request; do not modify it.
+var claudeVersion = json.RawMessage(`"vertex-2023-10-16"`)
 
 // maxErrorBody caps how much of an upstream error body is kept.
 const maxErrorBody = 64 << 10
@@ -70,8 +71,21 @@ func (p *Provider) prepareClaude(body []byte) (string, []byte, error) {
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return "", nil, p.badRequest("request body must be a JSON object: %v", err)
 	}
-	name, ok := jsonString(raw["model"])
-	if !ok || name == "" {
+	var (
+		m    *model // set here for a listed alias
+		name string
+	)
+	if plain, ok := plainJSONString(raw["model"]); ok {
+		// string(plain) in a map index does not copy.
+		if m = p.models[string(plain)]; m != nil {
+			name = m.alias
+		} else {
+			name = string(plain)
+		}
+	} else {
+		name, _ = jsonString(raw["model"]) // "" when not a string
+	}
+	if name == "" {
 		return "", nil, p.badRequest("request body needs a string model")
 	}
 	// Values in raw are exact literals from a valid document.
@@ -86,9 +100,11 @@ func (p *Provider) prepareClaude(body []byte) (string, []byte, error) {
 		}
 	}
 
-	m, err := p.resolveModel(name)
-	if err != nil {
-		return "", nil, err
+	if m == nil {
+		var err error
+		if m, err = p.resolveModel(name); err != nil {
+			return "", nil, err
+		}
 	}
 	if m.publisher != "anthropic" {
 		return "", nil, p.badRequest("model %q is publisher %q; /v1/messages serves anthropic models only", name, m.publisher)
@@ -103,18 +119,13 @@ func (p *Provider) prepareClaude(body []byte) (string, []byte, error) {
 		delete(raw, k)
 	}
 	if _, ok := raw["anthropic_version"]; !ok {
-		raw["anthropic_version"] = json.RawMessage(claudeVersion)
+		raw["anthropic_version"] = claudeVersion
 	}
 	out, err := json.Marshal(raw)
 	if err != nil {
 		return "", nil, p.badRequest("re-encoding request body: %v", err)
 	}
-
-	action := "rawPredict"
-	if stream {
-		action = "streamRawPredict"
-	}
-	return m.publisherURL(action), out, nil
+	return m.predictURL(stream), out, nil
 }
 
 func (p *Provider) badRequest(format string, args ...any) error {
@@ -127,14 +138,23 @@ func (p *Provider) badRequest(format string, args ...any) error {
 // jsonString decodes a JSON string literal, skipping the decoder when it
 // has no escapes.
 func jsonString(v json.RawMessage) (string, bool) {
-	if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' && bytes.IndexByte(v, '\\') < 0 {
-		return string(v[1 : len(v)-1]), true
+	if s, ok := plainJSONString(v); ok {
+		return string(s), true
 	}
 	var s string
 	if err := json.Unmarshal(v, &s); err != nil {
 		return "", false
 	}
 	return s, true
+}
+
+// plainJSONString returns the bytes inside a string literal with no
+// escapes, which are the decoded value.
+func plainJSONString(v json.RawMessage) ([]byte, bool) {
+	if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' && bytes.IndexByte(v, '\\') < 0 {
+		return v[1 : len(v)-1], true
+	}
+	return nil, false
 }
 
 // atDate turns an Anthropic dated ID (claude-haiku-4-5-20251001) into the

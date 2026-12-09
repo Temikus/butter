@@ -600,3 +600,36 @@ func BenchmarkPrepareClaudeBody(b *testing.B) {
 		})
 	}
 }
+
+// An escaped model name decodes before the alias lookup.
+func TestPrepareClaudeEscapedModel(t *testing.T) {
+	ts := newTokenServer(t)
+	p := newTestProvider(t, claudeConfig(t, ts, "http://vertex.test"))
+	url, out, err := p.prepareClaude([]byte(`{"model":"claude-coach","stream":true,"max_tokens":1,"messages":[]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := p.models["claude-coach"].publisherURL("streamRawPredict"); url != want {
+		t.Errorf("url = %q, want %q", url, want)
+	}
+	if !bytes.Contains(out, []byte(`"anthropic_version":"vertex-2023-10-16"`)) || bytes.Contains(out, []byte(`"model"`)) {
+		t.Errorf("body = %s", out)
+	}
+}
+
+// BenchmarkPrepareClaudeBodyUnlisted is the typical body under
+// allow_unlisted_models, with a dated ID that atDate rewrites.
+func BenchmarkPrepareClaudeBodyUnlisted(b *testing.B) {
+	ts := newTokenServer(b)
+	cfg := claudeConfig(b, ts, "http://127.0.0.1:1")
+	cfg.AllowUnlistedModels = true
+	p := newTestProvider(b, cfg)
+	body := bytes.Replace(claudeBenchBody(8), []byte(`"claude-coach"`), []byte(`"claude-haiku-4-5-20251001"`), 1)
+	b.ReportAllocs()
+	b.SetBytes(int64(len(body)))
+	for b.Loop() {
+		if _, _, err := p.prepareClaude(body); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

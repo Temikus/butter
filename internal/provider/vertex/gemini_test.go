@@ -580,6 +580,96 @@ func BenchmarkRewriteChatBody(b *testing.B) {
 	})
 }
 
+// hasContentFilter must match exactly where the quoted token does.
+func TestHasContentFilter(t *testing.T) {
+	for _, in := range []string{
+		``,
+		`content_filter`,
+		`"content_filter"`,
+		`"content_filter`,
+		`content_filter"`,
+		`{"finish_reason":"content_filter"}`,
+		`{"content":"say \"content_filter\" twice"}`,
+		`{"content":"content_filter","finish_reason":"stop"}`,
+		`{"content":"content_filter","finish_reason":"content_filter"}`,
+		`{"content":"content_filtered","finish_reason":"stop"}`,
+		`data: {"choices":[{"finish_reason":"content_filter"}]}`,
+	} {
+		want := bytes.Contains([]byte(in), []byte(`"content_filter"`))
+		if got := hasContentFilter([]byte(in)); got != want {
+			t.Errorf("hasContentFilter(%s) = %t, want %t", in, got, want)
+		}
+	}
+}
+
+// Listed models carry bytes built in New; a model built by hand has none
+// and computes them per request. Both must give the same request.
+func TestPrecomputedMatchesComputed(t *testing.T) {
+	ts := newTokenServer(t)
+	cfg := claudeConfig(t, ts, "http://vertex.test")
+	cfg.SafetySettings = json.RawMessage(aliasSafety)
+	cfg.Models["gemini-enforce"] = ModelConfig{ID: "gemini-3.5-flash", SafetySettings: json.RawMessage(reqSafety), SafetySettingsMode: SafetyModeEnforce}
+	cfg.Models["gemini-none"] = ModelConfig{ID: "google/gemini-3.5-pro", SafetySettings: json.RawMessage(`[]`), Region: "europe-west4"}
+	p := newTestProvider(t, cfg)
+
+	bodies := []string{
+		`{"model":"x","messages":[]}`,
+		`{"model":"x","messages":[],"safety_settings":` + reqSafety + `}`,
+		`{"model":"x","messages":[],"extra_body":{"other":1}}`,
+		`{"model":"x","messages":[],"extra_body":{"google":{"safety_settings":` + reqSafety + `}}}`,
+	}
+	for alias, m := range p.models {
+		fresh := &model{alias: m.alias, publisher: m.publisher, id: m.id, loc: m.loc, safety: m.safety, safetyMode: m.safetyMode, dropParams: m.dropParams}
+		for _, stream := range []bool{false, true} {
+			if got, want := m.predictURL(stream), fresh.predictURL(stream); got != want {
+				t.Errorf("%s: predictURL(%t) = %q, want %q", alias, stream, got, want)
+			}
+		}
+		if m.publisher == "anthropic" {
+			continue
+		}
+		for _, body := range bodies {
+			got, err := rewriteChatBody([]byte(body), m)
+			if err != nil {
+				t.Fatalf("%s: %v", alias, err)
+			}
+			want, err := rewriteChatBody([]byte(body), fresh)
+			if err != nil {
+				t.Fatalf("%s: %v", alias, err)
+			}
+			if !bytes.Equal(got, want) {
+				t.Errorf("%s, body %s:\n got %s\nwant %s", alias, body, got, want)
+			}
+		}
+	}
+}
+
+// BenchmarkRewriteChatBodyResolved runs the typical body against models
+// built by New, listed and unlisted, with provider safety settings added.
+func BenchmarkRewriteChatBodyResolved(b *testing.B) {
+	ts := newTokenServer(b)
+	cfg := baseConfig(b, ts)
+	cfg.SafetySettings = json.RawMessage(aliasSafety)
+	cfg.AllowUnlistedModels = true
+	p := newTestProvider(b, cfg)
+	body := openAIChatBody(8)
+	for _, name := range []string{"gemini-flash", "gemini-2.5-pro"} {
+		m, err := p.resolveModel(name)
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Run(fmt.Sprintf("%s/unlisted=%t", name, m.unlisted), func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(body)))
+			for b.Loop() {
+				if _, err := rewriteChatBody(body, m); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 // BenchmarkChatResponsePatch prices the content_filter check on the relay:
 // "clean" is every normal response (byte scan only), "blocked" the parse
 // and patch.

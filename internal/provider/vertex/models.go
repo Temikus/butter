@@ -44,6 +44,37 @@ type model struct {
 	safetyMode string          // SafetyModeDefault or SafetyModeEnforce
 	dropParams []string
 	unlisted   bool // resolved under allow_unlisted_models; id is the client's name
+
+	// Request bytes built once by precompute. An unlisted name inherits
+	// only safetyExtraBody; it computes the others per request.
+	safetyExtraBody     json.RawMessage // wrapSafety(safety); nil when safety is nil
+	modelJSON           json.RawMessage
+	rawPredictURL       string
+	streamRawPredictURL string
+}
+
+// modelLiteral is the JSON "model" value Vertex's OpenAI endpoint reads.
+func (m *model) modelLiteral() json.RawMessage {
+	if m.modelJSON != nil {
+		return m.modelJSON
+	}
+	// publisher and id are safe path segments, so they need no JSON escaping.
+	return json.RawMessage(`"` + m.publisher + "/" + m.id + `"`)
+}
+
+// precompute fills the request bytes. Call it last: they derive from
+// safety, loc, publisher and id. Without an id only safetyExtraBody is set.
+func (m *model) precompute() {
+	m.safetyExtraBody = nil
+	if m.safety != nil {
+		m.safetyExtraBody = wrapSafety(m.safety)
+	}
+	if m.id == "" {
+		return
+	}
+	m.modelJSON = m.modelLiteral()
+	m.rawPredictURL = m.publisherURL("rawPredict")
+	m.streamRawPredictURL = m.publisherURL("streamRawPredict")
 }
 
 // splitPublisher reads "publisher/model". A bare claude-* name is
@@ -93,7 +124,7 @@ func (p *Provider) resolveModel(name string) (*model, error) {
 	if !ok {
 		return nil, p.notFound(name)
 	}
-	m := p.unlistedDefaults
+	m := p.unlistedDefaults // has no id, so no id-derived bytes
 	m.alias, m.publisher, m.id, m.unlisted = name, pub, id, true
 	return &m, nil
 }
@@ -123,6 +154,7 @@ func (p *Provider) buildModels(cfg Config) error {
 	if err := checkSafetyMode(defaults.safety, defaults.safetyMode, cfg.AllowUnlistedModels); err != nil {
 		return fmt.Errorf("provider: %w", err)
 	}
+	defaults.precompute()
 	p.unlistedDefaults = defaults
 
 	p.models = make(map[string]*model, len(cfg.Models))
@@ -169,6 +201,7 @@ func (p *Provider) buildModel(alias string, mc ModelConfig, defaults model) (*mo
 	if err := checkSafetyMode(m.safety, m.safetyMode, true); err != nil {
 		return nil, err
 	}
+	m.precompute()
 	return &m, nil
 }
 

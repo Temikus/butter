@@ -200,3 +200,18 @@ func BenchmarkResolveModel(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkResolveModelUnlisted prices a name not in models under
+// allow_unlisted_models: a per-request copy of the provider defaults.
+func BenchmarkResolveModelUnlisted(b *testing.B) {
+	ts := newTokenServer(b)
+	cfg := baseConfig(b, ts)
+	cfg.AllowUnlistedModels = true
+	p := newTestProvider(b, cfg)
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := p.resolveModel("gemini-2.5-pro"); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
