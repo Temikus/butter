@@ -1,0 +1,166 @@
+package vertex
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+
+	"github.com/temikus/butter/internal/provider"
+)
+
+// Values of safety_settings_mode.
+const (
+	// SafetyModeDefault lets request safety settings win; configured ones
+	// apply only when the request has none.
+	SafetyModeDefault = "default"
+	// SafetyModeEnforce replaces request safety settings with configured ones.
+	SafetyModeEnforce = "enforce"
+)
+
+// ModelConfig is one client-facing alias. A nil SafetySettings or DropParams
+// and an empty Region or SafetySettingsMode inherit the provider value; a
+// set value replaces it, so an empty JSON array or slice clears it.
+type ModelConfig struct {
+	// ID is the upstream model, optionally "publisher/model".
+	ID                 string
+	Region             string
+	SafetySettings     json.RawMessage // JSON array, passed to Google as is
+	SafetySettingsMode string
+	DropParams         []string
+}
+
+// model is a resolved alias. Listed models are built once in New and shared;
+// do not modify one.
+type model struct {
+	alias      string
+	publisher  string // "google", "anthropic" or another Vertex publisher
+	id         string // upstream model ID without the publisher
+	loc        *location
+	safety     json.RawMessage // nil when none configured
+	safetyMode string          // SafetyModeDefault or SafetyModeEnforce
+	dropParams []string
+	unlisted   bool // resolved under allow_unlisted_models; id is the client's name
+}
+
+// splitPublisher reads "publisher/model". A bare claude-* name is
+// anthropic; any other bare name is google.
+func splitPublisher(name string) (publisher, id string, ok bool) {
+	if pub, rest, found := strings.Cut(name, "/"); found {
+		return pub, rest, pub != "" && rest != ""
+	}
+	if name == "" {
+		return "", "", false
+	}
+	if strings.HasPrefix(name, "claude-") {
+		return "anthropic", name, true
+	}
+	return "google", name, true
+}
+
+// resolveModel maps a client model name to its alias. An unlisted name is a
+// 404 ProviderError unless allow_unlisted_models is set.
+func (p *Provider) resolveModel(name string) (*model, error) {
+	if m, ok := p.models[name]; ok {
+		return m, nil
+	}
+	if !p.allowUnlisted {
+		return nil, p.notFound(name)
+	}
+	pub, id, ok := splitPublisher(name)
+	if !ok {
+		return nil, p.notFound(name)
+	}
+	m := p.unlistedDefaults
+	m.alias, m.publisher, m.id, m.unlisted = name, pub, id, true
+	return &m, nil
+}
+
+func (p *Provider) notFound(name string) error {
+	return &provider.ProviderError{
+		StatusCode: http.StatusNotFound,
+		Message:    fmt.Sprintf("vertex provider %q: model %q is not configured", p.name, name),
+	}
+}
+
+// buildModels resolves every alias and the unlisted-model defaults.
+func (p *Provider) buildModels(cfg Config) error {
+	defaults := model{
+		loc:        p.defaultLoc,
+		safety:     bytes.Clone(cfg.SafetySettings),
+		safetyMode: cfg.SafetySettingsMode,
+		dropParams: slices.Clone(cfg.DropParams),
+	}
+	if defaults.safetyMode == "" {
+		defaults.safetyMode = SafetyModeDefault
+	}
+	if err := checkSafety(defaults.safety, defaults.safetyMode, cfg.AllowUnlistedModels); err != nil {
+		return fmt.Errorf("provider: %w", err)
+	}
+	p.unlistedDefaults = defaults
+
+	p.models = make(map[string]*model, len(cfg.Models))
+	for alias, mc := range cfg.Models {
+		m, err := p.buildModel(alias, mc, defaults)
+		if err != nil {
+			return fmt.Errorf("model %q: %w", alias, err)
+		}
+		p.models[alias] = m
+	}
+	return nil
+}
+
+func (p *Provider) buildModel(alias string, mc ModelConfig, defaults model) (*model, error) {
+	if alias == "" {
+		return nil, errors.New("alias name is empty")
+	}
+	pub, id, ok := splitPublisher(mc.ID)
+	if !ok {
+		return nil, fmt.Errorf("id %q must be a model name or publisher/model", mc.ID)
+	}
+	m := defaults
+	m.alias, m.publisher, m.id = alias, pub, id
+	if mc.Region != "" {
+		loc, err := p.location(mc.Region)
+		if err != nil {
+			return nil, err
+		}
+		m.loc = loc
+	}
+	if mc.SafetySettings != nil {
+		m.safety = bytes.Clone(mc.SafetySettings)
+	}
+	if mc.SafetySettingsMode != "" {
+		m.safetyMode = mc.SafetySettingsMode
+	}
+	if mc.DropParams != nil {
+		m.dropParams = slices.Clone(mc.DropParams)
+	}
+	if err := checkSafety(m.safety, m.safetyMode, true); err != nil {
+		return nil, err
+	}
+	return &m, nil
+}
+
+// checkSafety validates settings and mode. enforce needs at least one
+// setting when the values are in use.
+func checkSafety(settings json.RawMessage, mode string, inUse bool) error {
+	if mode != SafetyModeDefault && mode != SafetyModeEnforce {
+		return fmt.Errorf("safety_settings_mode %q must be %q or %q", mode, SafetyModeDefault, SafetyModeEnforce)
+	}
+	n := 0
+	if settings != nil {
+		var entries []json.RawMessage
+		if err := json.Unmarshal(settings, &entries); err != nil {
+			return fmt.Errorf("safety_settings must be a JSON array: %w", err)
+		}
+		n = len(entries)
+	}
+	if inUse && mode == SafetyModeEnforce && n == 0 {
+		return errors.New("safety_settings_mode enforce needs safety_settings")
+	}
+	return nil
+}
