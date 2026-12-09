@@ -1,10 +1,12 @@
 package vertex
 
 import (
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
 
+	"github.com/temikus/butter/internal/provider"
 	"github.com/temikus/butter/internal/provider/openaicompat"
 )
 
@@ -68,6 +70,21 @@ func validLocation(loc string) bool {
 // "rawPredict", "streamRawPredict" or "predict".
 func (m *model) publisherURL(action string) string {
 	return m.loc.baseURL + "/publishers/" + m.publisher + "/models/" + m.id + ":" + action
+}
+
+// maxErrorBody caps how much of an upstream error body is kept.
+const maxErrorBody = 64 << 10
+
+// upstreamError turns a non-2xx response into a ProviderError carrying its
+// status and up to maxErrorBody of its body. A status below 400 becomes
+// 502. The caller closes the body.
+func upstreamError(resp *http.Response) error {
+	msg, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
+	status := resp.StatusCode
+	if status < 400 {
+		status = http.StatusBadGateway
+	}
+	return &provider.ProviderError{StatusCode: status, Message: string(msg)}
 }
 
 // predictURL returns the rawPredict URL, or streamRawPredict when stream is

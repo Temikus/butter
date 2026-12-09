@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 
 	"github.com/temikus/butter/internal/provider"
@@ -16,9 +15,6 @@ var _ provider.AnthropicNativeHandler = (*Provider)(nil)
 // claudeVersion is the anthropic_version Vertex requires in the body.
 // Shared by every request; do not modify it.
 var claudeVersion = json.RawMessage(`"vertex-2023-10-16"`)
-
-// maxErrorBody caps how much of an upstream error body is kept.
-const maxErrorBody = 64 << 10
 
 // HandleAnthropicNative sends an Anthropic Messages request to Claude on
 // Vertex (rawPredict, or streamRawPredict when stream is true). The
@@ -53,12 +49,7 @@ func (p *Provider) HandleAnthropicNative(ctx context.Context, body []byte, heade
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		defer func() { _ = resp.Body.Close() }()
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
-		status := resp.StatusCode
-		if status < 400 {
-			status = http.StatusBadGateway
-		}
-		return nil, &provider.ProviderError{StatusCode: status, Message: string(msg)}
+		return nil, upstreamError(resp)
 	}
 	return resp, nil
 }

@@ -15,9 +15,6 @@ import (
 
 var _ provider.EmbeddingProvider = (*Provider)(nil)
 
-// maxPredictErrorBody caps how much of an upstream error body is kept.
-const maxPredictErrorBody = 64 << 10
-
 // Embeddings sends every input of an OpenAI embeddings request to the
 // model's :predict endpoint in one call and returns an OpenAI-format body.
 func (p *Provider) Embeddings(ctx context.Context, req *provider.EmbeddingRequest) (*provider.EmbeddingResponse, error) {
@@ -53,12 +50,7 @@ func (p *Provider) Embeddings(ctx context.Context, req *provider.EmbeddingReques
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, maxPredictErrorBody))
-		status := resp.StatusCode
-		if status < 400 {
-			status = http.StatusBadGateway
-		}
-		return nil, &provider.ProviderError{StatusCode: status, Message: string(msg)}
+		return nil, upstreamError(resp)
 	}
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {

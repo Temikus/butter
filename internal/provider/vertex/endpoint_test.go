@@ -1,6 +1,36 @@
 package vertex
 
-import "testing"
+import (
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/temikus/butter/internal/provider"
+)
+
+func TestUpstreamError(t *testing.T) {
+	tests := []struct {
+		status, wantStatus int
+		body               string
+		wantLen            int
+	}{
+		{http.StatusTooManyRequests, http.StatusTooManyRequests, `{"error":"quota"}`, len(`{"error":"quota"}`)},
+		{http.StatusFound, http.StatusBadGateway, "moved", len("moved")},
+		{http.StatusInternalServerError, http.StatusInternalServerError, strings.Repeat("x", maxErrorBody+10), maxErrorBody},
+	}
+	for _, tt := range tests {
+		resp := &http.Response{StatusCode: tt.status, Body: io.NopCloser(strings.NewReader(tt.body))}
+		var pe *provider.ProviderError
+		if !errors.As(upstreamError(resp), &pe) {
+			t.Fatalf("status %d: not a ProviderError", tt.status)
+		}
+		if pe.StatusCode != tt.wantStatus || len(pe.Message) != tt.wantLen || !strings.HasPrefix(tt.body, pe.Message) {
+			t.Errorf("status %d: got %d with %d-byte message, want %d with %d bytes", tt.status, pe.StatusCode, len(pe.Message), tt.wantStatus, tt.wantLen)
+		}
+	}
+}
 
 func TestLocationBaseURL(t *testing.T) {
 	tests := []struct {
