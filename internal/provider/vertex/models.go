@@ -40,25 +40,44 @@ type model struct {
 	publisher  string // "google", "anthropic" or another Vertex publisher
 	id         string // upstream model ID without the publisher
 	loc        *location
-	safety     json.RawMessage // nil when none configured
+	safety     json.RawMessage // nil when none configured; never an empty array
 	safetyMode string          // SafetyModeDefault or SafetyModeEnforce
 	dropParams []string
 	unlisted   bool // resolved under allow_unlisted_models; id is the client's name
 }
 
 // splitPublisher reads "publisher/model". A bare claude-* name is
-// anthropic; any other bare name is google.
+// anthropic; any other bare name is google. Both parts go into URL paths,
+// so each must be a safe path segment.
 func splitPublisher(name string) (publisher, id string, ok bool) {
 	if pub, rest, found := strings.Cut(name, "/"); found {
-		return pub, rest, pub != "" && rest != ""
+		return pub, rest, safeSegment(pub) && safeSegment(rest)
 	}
-	if name == "" {
+	if !safeSegment(name) {
 		return "", "", false
 	}
 	if strings.HasPrefix(name, "claude-") {
 		return "anthropic", name, true
 	}
 	return "google", name, true
+}
+
+// safeSegment accepts [A-Za-z0-9._@-]+ except "." and "..". Nothing in it
+// can add a path segment, query or fragment to a URL.
+func safeSegment(s string) bool {
+	if s == "" || s == "." || s == ".." {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case c == '.', c == '_', c == '@', c == '-':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // resolveModel maps a client model name to its alias. An unlisted name is a
@@ -88,16 +107,20 @@ func (p *Provider) notFound(name string) error {
 
 // buildModels resolves every alias and the unlisted-model defaults.
 func (p *Provider) buildModels(cfg Config) error {
+	safety, err := normalizeSafety(cfg.SafetySettings)
+	if err != nil {
+		return fmt.Errorf("provider: %w", err)
+	}
 	defaults := model{
 		loc:        p.defaultLoc,
-		safety:     bytes.Clone(cfg.SafetySettings),
+		safety:     safety,
 		safetyMode: cfg.SafetySettingsMode,
 		dropParams: slices.Clone(cfg.DropParams),
 	}
 	if defaults.safetyMode == "" {
 		defaults.safetyMode = SafetyModeDefault
 	}
-	if err := checkSafety(defaults.safety, defaults.safetyMode, cfg.AllowUnlistedModels); err != nil {
+	if err := checkSafetyMode(defaults.safety, defaults.safetyMode, cfg.AllowUnlistedModels); err != nil {
 		return fmt.Errorf("provider: %w", err)
 	}
 	p.unlistedDefaults = defaults
@@ -131,7 +154,11 @@ func (p *Provider) buildModel(alias string, mc ModelConfig, defaults model) (*mo
 		m.loc = loc
 	}
 	if mc.SafetySettings != nil {
-		m.safety = bytes.Clone(mc.SafetySettings)
+		safety, err := normalizeSafety(mc.SafetySettings)
+		if err != nil {
+			return nil, err
+		}
+		m.safety = safety
 	}
 	if mc.SafetySettingsMode != "" {
 		m.safetyMode = mc.SafetySettingsMode
@@ -139,27 +166,35 @@ func (p *Provider) buildModel(alias string, mc ModelConfig, defaults model) (*mo
 	if mc.DropParams != nil {
 		m.dropParams = slices.Clone(mc.DropParams)
 	}
-	if err := checkSafety(m.safety, m.safetyMode, true); err != nil {
+	if err := checkSafetyMode(m.safety, m.safetyMode, true); err != nil {
 		return nil, err
 	}
 	return &m, nil
 }
 
-// checkSafety validates settings and mode. enforce needs at least one
-// setting when the values are in use.
-func checkSafety(settings json.RawMessage, mode string, inUse bool) error {
+// normalizeSafety checks raw is a JSON array or null and copies it. An empty
+// array or null becomes nil, so nil always means "no settings".
+func normalizeSafety(raw json.RawMessage) (json.RawMessage, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	var entries []json.RawMessage
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		return nil, fmt.Errorf("safety_settings must be a JSON array: %w", err)
+	}
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	return bytes.Clone(raw), nil
+}
+
+// checkSafetyMode validates mode. enforce needs settings when the values
+// are in use.
+func checkSafetyMode(settings json.RawMessage, mode string, inUse bool) error {
 	if mode != SafetyModeDefault && mode != SafetyModeEnforce {
 		return fmt.Errorf("safety_settings_mode %q must be %q or %q", mode, SafetyModeDefault, SafetyModeEnforce)
 	}
-	n := 0
-	if settings != nil {
-		var entries []json.RawMessage
-		if err := json.Unmarshal(settings, &entries); err != nil {
-			return fmt.Errorf("safety_settings must be a JSON array: %w", err)
-		}
-		n = len(entries)
-	}
-	if inUse && mode == SafetyModeEnforce && n == 0 {
+	if inUse && mode == SafetyModeEnforce && settings == nil {
 		return errors.New("safety_settings_mode enforce needs safety_settings")
 	}
 	return nil

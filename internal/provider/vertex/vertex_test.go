@@ -169,6 +169,8 @@ func TestNewValidation(t *testing.T) {
 		{"bad private key", func(c *Config) { c.CredentialsFile = badKey }, "private key"},
 		{"alias without id", func(c *Config) { c.Models = map[string]ModelConfig{"a": {}} }, "id"},
 		{"alias bad publisher form", func(c *Config) { c.Models = map[string]ModelConfig{"a": {ID: "/x"}} }, "id"},
+		{"alias id with path segments", func(c *Config) { c.Models = map[string]ModelConfig{"a": {ID: "google/x/../../y"}} }, "id"},
+		{"alias id with query", func(c *Config) { c.Models = map[string]ModelConfig{"a": {ID: "anthropic/x:rawPredict?alt=sse#"}} }, "id"},
 		{"unknown safety mode", func(c *Config) { c.SafetySettingsMode = "strict" }, "safety_settings_mode"},
 		{"unknown alias safety mode", func(c *Config) {
 			c.Models = map[string]ModelConfig{"a": {ID: "g", SafetySettingsMode: "strict"}}
@@ -269,6 +271,9 @@ func TestPassthroughInjectsTokenAndDropsClientAuth(t *testing.T) {
 	h.Set("Authorization", "Bearer client-secret")
 	h.Set("X-Api-Key", "client-key")
 	h.Set("X-Goog-Api-Key", "client-goog-key")
+	h.Set("X-Goog-User-Project", "other-project")
+	h.Set("Cookie", "session=client")
+	h.Set("Proxy-Authorization", "Basic client")
 	h.Set("Content-Type", "application/json")
 	h.Set("Anthropic-Beta", "x")
 
@@ -288,7 +293,7 @@ func TestPassthroughInjectsTokenAndDropsClientAuth(t *testing.T) {
 	if got := req.Header.Get("Authorization"); got != "Bearer tok-1" {
 		t.Errorf("Authorization = %q, want provider token", got)
 	}
-	for _, k := range []string{"X-Api-Key", "X-Goog-Api-Key"} {
+	for _, k := range []string{"X-Api-Key", "X-Goog-Api-Key", "X-Goog-User-Project", "Cookie", "Proxy-Authorization"} {
 		if v := req.Header.Get(k); v != "" {
 			t.Errorf("%s forwarded: %q", k, v)
 		}
@@ -312,7 +317,7 @@ func TestPassthroughRejectsDotDot(t *testing.T) {
 	cfg.BaseURL = up.URL
 	p := newTestProvider(t, cfg)
 
-	for _, path := range []string{"/../../projects/other/x", "/a/..", "/a/../b"} {
+	for _, path := range []string{"/../../projects/other/x", "/a/..", "/a/../b", "/%2e%2e/x", "/%2E./x", "/a/.%2E", "/%2e%2e%2fx"} {
 		_, err := p.Passthrough(context.Background(), http.MethodGet, path, nil, http.Header{})
 		var pe *provider.ProviderError
 		if !errors.As(err, &pe) || pe.StatusCode != http.StatusBadRequest {

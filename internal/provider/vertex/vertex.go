@@ -152,7 +152,12 @@ func (p *Provider) SupportsOperation(op provider.Operation) bool {
 // Passthrough sends a raw request under the project and default location.
 // The provider's token replaces any client credentials.
 func (p *Provider) Passthrough(ctx context.Context, method, path string, body io.Reader, headers http.Header) (*http.Response, error) {
-	if hasDotDot(path) {
+	req, err := http.NewRequestWithContext(ctx, method, p.defaultLoc.baseURL+path, body)
+	if err != nil {
+		return nil, fmt.Errorf("vertex provider %q: building request: %w", p.name, err)
+	}
+	// Check the decoded path: "%2e%2e" in the raw string is ".." here.
+	if hasDotDot(req.URL.Path) {
 		return nil, &provider.ProviderError{
 			StatusCode: http.StatusBadRequest,
 			Message:    fmt.Sprintf("vertex provider %q: path must not contain '..' segments", p.name),
@@ -162,13 +167,11 @@ func (p *Provider) Passthrough(ctx context.Context, method, path string, body io
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, method, p.defaultLoc.baseURL+path, body)
-	if err != nil {
-		return nil, fmt.Errorf("vertex provider %q: building request: %w", p.name, err)
-	}
 	for k, vs := range headers {
 		switch http.CanonicalHeaderKey(k) {
-		case "Authorization", "X-Api-Key", "X-Goog-Api-Key":
+		case "Authorization", "Proxy-Authorization", "X-Api-Key", "X-Goog-Api-Key", "Cookie":
+			continue
+		case "X-Goog-User-Project": // would bill quota to another project
 			continue
 		}
 		for _, v := range vs {

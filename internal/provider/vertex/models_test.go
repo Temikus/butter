@@ -10,6 +10,16 @@ import (
 	"github.com/temikus/butter/internal/provider"
 )
 
+// unsafeModelNames could change the request URL if placed in a path.
+var unsafeModelNames = []string{
+	"", "/x", "x/", "/", ".", "..", "google/.", "google/..", "../x",
+	"google/../../..",
+	"google/../../../../projects/other-proj/locations/us-central1/publishers/google/models/gemini",
+	"anthropic/x:rawPredict?alt=sse#",
+	"google/x/../../y",
+	"a b", "x%2fy", "x?y", "x#y", "x:y", "x\\y",
+}
+
 func TestSplitPublisher(t *testing.T) {
 	tests := []struct{ in, pub, id string }{
 		{"gemini-3.5-flash", "google", "gemini-3.5-flash"},
@@ -18,6 +28,9 @@ func TestSplitPublisher(t *testing.T) {
 		{"google/gemini-2.5-pro", "google", "gemini-2.5-pro"},
 		{"meta/llama-4", "meta", "llama-4"},
 		{"text-embedding-005", "google", "text-embedding-005"},
+		{"claude-sonnet-4-6@20250514", "anthropic", "claude-sonnet-4-6@20250514"},
+		{"anthropic/claude-sonnet-4-6@20250514", "anthropic", "claude-sonnet-4-6@20250514"},
+		{"Model_v1.2", "google", "Model_v1.2"},
 	}
 	for _, tt := range tests {
 		pub, id, ok := splitPublisher(tt.in)
@@ -25,7 +38,7 @@ func TestSplitPublisher(t *testing.T) {
 			t.Errorf("splitPublisher(%q) = %q, %q, %v; want %q, %q", tt.in, pub, id, ok, tt.pub, tt.id)
 		}
 	}
-	for _, bad := range []string{"", "/x", "x/", "/"} {
+	for _, bad := range unsafeModelNames {
 		if _, _, ok := splitPublisher(bad); ok {
 			t.Errorf("splitPublisher(%q) ok", bad)
 		}
@@ -75,7 +88,7 @@ func TestResolveModelAliasesAndOverrides(t *testing.T) {
 	}
 
 	m, _ = p.resolveModel("cleared")
-	if len(m.safety) != 2 || len(m.dropParams) != 0 {
+	if m.safety != nil || len(m.dropParams) != 0 {
 		t.Errorf("explicit empty values did not replace provider values: safety=%s drop=%v", m.safety, m.dropParams)
 	}
 
@@ -133,12 +146,48 @@ func TestResolveModelUnlisted(t *testing.T) {
 			t.Errorf("listed alias = %+v", m)
 		}
 
-		_, err = p.resolveModel("/bad")
-		var pe *provider.ProviderError
-		if !errors.As(err, &pe) || pe.StatusCode != http.StatusNotFound {
-			t.Fatalf("bad unlisted name: err = %v, want 404", err)
+		for _, name := range unsafeModelNames {
+			_, err = p.resolveModel(name)
+			var pe *provider.ProviderError
+			if !errors.As(err, &pe) || pe.StatusCode != http.StatusNotFound {
+				t.Errorf("unlisted name %q: err = %v, want 404", name, err)
+			}
 		}
 	})
+}
+
+func TestEmptySafetySettingsResolveToNil(t *testing.T) {
+	ts := newTokenServer(t)
+	for _, raw := range []string{`[]`, `null`, ` [ ] `} {
+		t.Run(raw, func(t *testing.T) {
+			cfg := baseConfig(t, ts)
+			cfg.AllowUnlistedModels = true
+			cfg.SafetySettings = json.RawMessage(raw)
+			cfg.Models = map[string]ModelConfig{
+				"inherit": {ID: "gemini-3.5-flash"},
+				"alias":   {ID: "gemini-3.5-flash", SafetySettings: json.RawMessage(raw)},
+			}
+			p := newTestProvider(t, cfg)
+			for _, name := range []string{"inherit", "alias", "unlisted-gemini"} {
+				m, err := p.resolveModel(name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if m.safety != nil {
+					t.Errorf("%s: safety = %q, want nil", name, m.safety)
+				}
+			}
+		})
+	}
+
+	// An alias's empty value still replaces non-empty provider settings.
+	cfg := baseConfig(t, ts)
+	cfg.SafetySettings = json.RawMessage(`[{"category":"X","threshold":"Y"}]`)
+	cfg.Models = map[string]ModelConfig{"a": {ID: "g", SafetySettings: json.RawMessage(`null`)}}
+	p := newTestProvider(t, cfg)
+	if m, _ := p.resolveModel("a"); m.safety != nil {
+		t.Errorf("alias null did not clear provider settings: %q", m.safety)
+	}
 }
 
 func BenchmarkResolveModel(b *testing.B) {
