@@ -202,6 +202,7 @@ func TestBuildPredictBody(t *testing.T) {
 		{"null dimensions", plain, `{"input":"a","dimensions":null}`, `{"instances":[{"content":"a"}]}`, 1, false},
 		{"float format and user dropped", plain, `{"input":"a","encoding_format":"float","user":"u-1","extra":{"x":1}}`, `{"instances":[{"content":"a"}]}`, 1, false},
 		{"base64 format not sent upstream", plain, `{"input":"a","encoding_format":"base64"}`, `{"instances":[{"content":"a"}]}`, 1, true},
+		{"escaped base64 format", plain, `{"input":"a","encoding_format":"base64"}`, `{"instances":[{"content":"a"}]}`, 1, true},
 		{"non-string format ignored", plain, `{"input":"a","encoding_format":7}`, `{"instances":[{"content":"a"}]}`, 1, false},
 		{"base64 format in drop_params", noFormat, `{"input":"a","encoding_format":"base64"}`, `{"instances":[{"content":"a"}]}`, 1, false},
 		{"dimensions in drop_params", noDims, `{"input":"a","dimensions":64}`, `{"instances":[{"content":"a"}]}`, 1, false},

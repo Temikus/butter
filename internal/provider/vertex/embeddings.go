@@ -106,7 +106,11 @@ func buildPredictBody(raw []byte, m *model) (predictCall, error) {
 			return predictCall{}, badBody("dimensions must be a positive integer")
 		}
 	}
-	b64 := bytes.Equal(in.EncodingFormat, []byte(`"base64"`)) && !slices.Contains(m.dropParams, "encoding_format")
+	var format string
+	if len(in.EncodingFormat) > 0 && in.EncodingFormat[0] == '"' {
+		_ = json.Unmarshal(in.EncodingFormat, &format)
+	}
+	b64 := format == "base64" && !slices.Contains(m.dropParams, "encoding_format")
 
 	size := len(`{"instances":[],"parameters":{"outputDimensionality":}}`) + 20
 	for _, s := range inputs {

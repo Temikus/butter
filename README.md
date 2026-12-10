@@ -299,7 +299,7 @@ routing:
 | `models` | provider | Aliases. `id` is the upstream model: `publisher/model`, or a bare name, where `claude-*` means `anthropic` and anything else `google`. |
 | `safety_settings` | provider, alias | Gemini safety settings, passed to Google as written. |
 | `safety_settings_mode` | provider, alias | `default` or `enforce`. See [Safety settings](#safety-settings). |
-| `drop_params` | provider, alias | Top-level request fields removed before the call. Embeddings read only `input`, `dimensions` and `encoding_format`, so there only the last two can be dropped. `encoding_format: base64` returns base64 float32 vectors, as OpenAI does. |
+| `drop_params` | provider, alias | Top-level request fields removed before the call. Embeddings read only `input`, `dimensions` and `encoding_format`, so there only the last two can be dropped. `encoding_format: base64` returns base64 float32 vectors, as OpenAI does; dropping `encoding_format` returns floats instead. |
 | `allow_unlisted_models` | provider | Serve model names not under `models`, with the provider-level settings. Off by default. For an unlisted Claude name, a trailing `-YYYYMMDD` becomes `@YYYYMMDD`. |
 | `base_url` | provider | Replaces the scheme and host of every Vertex URL. For tests against a mock. |
 
