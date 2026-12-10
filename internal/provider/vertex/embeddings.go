@@ -3,9 +3,12 @@ package vertex
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"slices"
 	"strconv"
@@ -28,7 +31,7 @@ func (p *Provider) Embeddings(ctx context.Context, req *provider.EmbeddingReques
 			Message:    fmt.Sprintf("vertex provider %q: model %q is a Claude model and has no embeddings", p.name, req.Model),
 		}
 	}
-	body, n, err := buildPredictBody(req.RawBody, m)
+	call, err := buildPredictBody(req.RawBody, m)
 	if err != nil {
 		return nil, err
 	}
@@ -36,7 +39,7 @@ func (p *Provider) Embeddings(ctx context.Context, req *provider.EmbeddingReques
 	if err != nil {
 		return nil, err
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, m.publisherURL("predict"), bytes.NewReader(body))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, m.publisherURL("predict"), bytes.NewReader(call.body))
 	if err != nil {
 		return nil, fmt.Errorf("vertex provider %q: building request: %w", p.name, err)
 	}
@@ -56,7 +59,7 @@ func (p *Provider) Embeddings(ctx context.Context, req *provider.EmbeddingReques
 	if err != nil {
 		return nil, p.badGateway("reading predict response: %v", err)
 	}
-	out, err := translatePredictResponse(raw, req.Model, n)
+	out, err := translatePredictResponse(raw, req.Model, call.n, call.base64)
 	if err != nil {
 		return nil, p.badGateway("%v", err)
 	}
@@ -70,31 +73,40 @@ func (p *Provider) badGateway(format string, args ...any) error {
 	}
 }
 
+// predictCall is one :predict request: the body, its instance count, and
+// whether the client asked for base64 vectors.
+type predictCall struct {
+	body   []byte
+	n      int
+	base64 bool
+}
+
 // buildPredictBody turns an OpenAI embeddings body into
-// {"instances":[{"content":...}],"parameters":{"outputDimensionality":N}}
-// and returns the instance count. Only input and dimensions are read, so
-// encoding_format and every other field are dropped. Input strings are
-// copied as JSON literals, without decoding.
-func buildPredictBody(raw []byte, m *model) ([]byte, int, error) {
+// {"instances":[{"content":...}],"parameters":{"outputDimensionality":N}}.
+// Only input, dimensions and encoding_format are read; every other field
+// is dropped. Input strings are copied as JSON literals, without decoding.
+func buildPredictBody(raw []byte, m *model) (predictCall, error) {
 	var in struct {
-		Input      json.RawMessage `json:"input"`
-		Dimensions json.RawMessage `json:"dimensions"`
+		Input          json.RawMessage `json:"input"`
+		Dimensions     json.RawMessage `json:"dimensions"`
+		EncodingFormat json.RawMessage `json:"encoding_format"`
 	}
 	if err := json.Unmarshal(raw, &in); err != nil {
-		return nil, 0, badBody("must be a JSON object")
+		return predictCall{}, badBody("must be a JSON object")
 	}
 
 	inputs, err := splitInputs(in.Input)
 	if err != nil {
-		return nil, 0, err
+		return predictCall{}, err
 	}
 
 	dims := 0
 	if !isNull(in.Dimensions) && !slices.Contains(m.dropParams, "dimensions") {
 		if json.Unmarshal(in.Dimensions, &dims) != nil || dims <= 0 {
-			return nil, 0, badBody("dimensions must be a positive integer")
+			return predictCall{}, badBody("dimensions must be a positive integer")
 		}
 	}
+	b64 := bytes.Equal(in.EncodingFormat, []byte(`"base64"`)) && !slices.Contains(m.dropParams, "encoding_format")
 
 	size := len(`{"instances":[],"parameters":{"outputDimensionality":}}`) + 20
 	for _, s := range inputs {
@@ -117,7 +129,7 @@ func buildPredictBody(raw []byte, m *model) ([]byte, int, error) {
 		out = append(out, '}')
 	}
 	out = append(out, '}')
-	return out, len(inputs), nil
+	return predictCall{body: out, n: len(inputs), base64: b64}, nil
 }
 
 // splitInputs returns each input string as a raw JSON literal.
@@ -158,8 +170,9 @@ type predictResponse struct {
 
 // translatePredictResponse builds the OpenAI embeddings body from a
 // :predict reply with want predictions, in input order. Values arrays are
-// copied as bytes. prompt_tokens sums statistics.token_count.
-func translatePredictResponse(raw []byte, alias string, want int) ([]byte, error) {
+// copied as bytes, or with b64 encoded as OpenAI does. prompt_tokens sums
+// statistics.token_count.
+func translatePredictResponse(raw []byte, alias string, want int, b64 bool) ([]byte, error) {
 	var pr predictResponse
 	if err := json.Unmarshal(raw, &pr); err != nil {
 		return nil, fmt.Errorf("predict response is not valid JSON: %v", err)
@@ -190,7 +203,13 @@ func translatePredictResponse(raw []byte, alias string, want int) ([]byte, error
 		out = append(out, `{"object":"embedding","index":`...)
 		out = strconv.AppendInt(out, int64(i), 10)
 		out = append(out, `,"embedding":`...)
-		out = append(out, v...)
+		if b64 {
+			if out, err = appendBase64Vector(out, v); err != nil {
+				return nil, fmt.Errorf("prediction %d: %v", i, err)
+			}
+		} else {
+			out = append(out, v...)
+		}
 		out = append(out, '}')
 		tokens += pred.Embeddings.Statistics.TokenCount
 	}
@@ -202,4 +221,20 @@ func translatePredictResponse(raw []byte, alias string, want int) ([]byte, error
 	out = strconv.AppendInt(out, int64(tokens), 10)
 	out = append(out, `}}`...)
 	return out, nil
+}
+
+// appendBase64Vector appends values as a JSON string holding base64 of
+// little-endian float32, the bytes OpenAI returns for encoding_format base64.
+func appendBase64Vector(out []byte, values json.RawMessage) ([]byte, error) {
+	var fs []float32
+	if err := json.Unmarshal(values, &fs); err != nil {
+		return nil, fmt.Errorf("embeddings.values is not a float array: %v", err)
+	}
+	buf := make([]byte, 4*len(fs))
+	for i, f := range fs {
+		binary.LittleEndian.PutUint32(buf[4*i:], math.Float32bits(f))
+	}
+	out = append(out, '"')
+	out = base64.StdEncoding.AppendEncode(out, buf)
+	return append(out, '"'), nil
 }

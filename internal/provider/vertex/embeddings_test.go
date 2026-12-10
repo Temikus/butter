@@ -3,9 +3,12 @@ package vertex
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -183,32 +186,99 @@ func TestEmbeddingsIndexOrderAndUsageSum(t *testing.T) {
 func TestBuildPredictBody(t *testing.T) {
 	plain := &model{}
 	noDims := &model{dropParams: []string{"dimensions"}}
+	noFormat := &model{dropParams: []string{"encoding_format"}}
 	cases := []struct {
-		name string
-		m    *model
-		in   string
-		want string
-		n    int
+		name   string
+		m      *model
+		in     string
+		want   string
+		n      int
+		base64 bool
 	}{
-		{"string", plain, `{"model":"m","input":"hi"}`, `{"instances":[{"content":"hi"}]}`, 1},
-		{"array", plain, `{"model":"m","input":["a","b"]}`, `{"instances":[{"content":"a"},{"content":"b"}]}`, 2},
-		{"unicode escapes kept", plain, `{"input":"café \n"}`, `{"instances":[{"content":"café \n"}]}`, 1},
-		{"dimensions", plain, `{"input":"a","dimensions":64}`, `{"instances":[{"content":"a"}],"parameters":{"outputDimensionality":64}}`, 1},
-		{"null dimensions", plain, `{"input":"a","dimensions":null}`, `{"instances":[{"content":"a"}]}`, 1},
-		{"encoding_format and user dropped", plain, `{"input":"a","encoding_format":"float","user":"u-1","extra":{"x":1}}`, `{"instances":[{"content":"a"}]}`, 1},
-		{"dimensions in drop_params", noDims, `{"input":"a","dimensions":64}`, `{"instances":[{"content":"a"}]}`, 1},
+		{"string", plain, `{"model":"m","input":"hi"}`, `{"instances":[{"content":"hi"}]}`, 1, false},
+		{"array", plain, `{"model":"m","input":["a","b"]}`, `{"instances":[{"content":"a"},{"content":"b"}]}`, 2, false},
+		{"unicode escapes kept", plain, `{"input":"café \n"}`, `{"instances":[{"content":"café \n"}]}`, 1, false},
+		{"dimensions", plain, `{"input":"a","dimensions":64}`, `{"instances":[{"content":"a"}],"parameters":{"outputDimensionality":64}}`, 1, false},
+		{"null dimensions", plain, `{"input":"a","dimensions":null}`, `{"instances":[{"content":"a"}]}`, 1, false},
+		{"float format and user dropped", plain, `{"input":"a","encoding_format":"float","user":"u-1","extra":{"x":1}}`, `{"instances":[{"content":"a"}]}`, 1, false},
+		{"base64 format not sent upstream", plain, `{"input":"a","encoding_format":"base64"}`, `{"instances":[{"content":"a"}]}`, 1, true},
+		{"non-string format ignored", plain, `{"input":"a","encoding_format":7}`, `{"instances":[{"content":"a"}]}`, 1, false},
+		{"base64 format in drop_params", noFormat, `{"input":"a","encoding_format":"base64"}`, `{"instances":[{"content":"a"}]}`, 1, false},
+		{"dimensions in drop_params", noDims, `{"input":"a","dimensions":64}`, `{"instances":[{"content":"a"}]}`, 1, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, n, err := buildPredictBody([]byte(tc.in), tc.m)
+			got, err := buildPredictBody([]byte(tc.in), tc.m)
 			if err != nil {
 				t.Fatalf("err = %v", err)
 			}
-			if n != tc.n {
-				t.Errorf("n = %d, want %d", n, tc.n)
+			if got.n != tc.n {
+				t.Errorf("n = %d, want %d", got.n, tc.n)
 			}
-			jsonEqual(t, got, tc.want)
+			if got.base64 != tc.base64 {
+				t.Errorf("base64 = %v, want %v", got.base64, tc.base64)
+			}
+			jsonEqual(t, got.body, tc.want)
 		})
+	}
+}
+
+// With encoding_format base64, each vector is base64 of little-endian
+// float32, as OpenAI returns it and as the OpenAI SDKs decode it.
+func TestEmbeddingsBase64(t *testing.T) {
+	up := newChatUpstream(t, http.StatusOK, "application/json",
+		predictReply([]string{"[0.5,-0.25,1e-7]", "[-0.034301675856113434]"}, []int{1, 2}))
+	p := geminiProvider(t, up, embedModels)
+
+	resp, err := p.Embeddings(context.Background(), embedReq("embed", `{"model":"embed","input":["a","b"],"encoding_format":"base64"}`))
+	if err != nil {
+		t.Fatalf("Embeddings: %v", err)
+	}
+	var got struct {
+		Data []struct {
+			Index     int    `json:"index"`
+			Embedding string `json:"embedding"`
+		} `json:"data"`
+		Usage struct {
+			PromptTokens int `json:"prompt_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal(resp.RawBody, &got); err != nil {
+		t.Fatalf("embedding is not a string: %v: %s", err, resp.RawBody)
+	}
+	want := [][]float32{{0.5, -0.25, 1e-7}, {-0.034301675856113434}}
+	if len(got.Data) != len(want) {
+		t.Fatalf("data has %d entries, want %d", len(got.Data), len(want))
+	}
+	for i, d := range got.Data {
+		raw, err := base64.StdEncoding.DecodeString(d.Embedding)
+		if err != nil {
+			t.Fatalf("data[%d]: not base64: %v", i, err)
+		}
+		if len(raw) != 4*len(want[i]) {
+			t.Fatalf("data[%d]: %d bytes, want %d", i, len(raw), 4*len(want[i]))
+		}
+		for j, w := range want[i] {
+			if f := math.Float32frombits(binary.LittleEndian.Uint32(raw[4*j:])); f != w {
+				t.Errorf("data[%d][%d] = %v, want %v", i, j, f, w)
+			}
+		}
+		if d.Index != i {
+			t.Errorf("data[%d].index = %d", i, d.Index)
+		}
+	}
+	if got.Usage.PromptTokens != 3 {
+		t.Errorf("prompt_tokens = %d, want 3", got.Usage.PromptTokens)
+	}
+}
+
+func TestEmbeddingsBase64BadValues502(t *testing.T) {
+	up := newChatUpstream(t, http.StatusOK, "application/json", []byte(`{"predictions":[{"embeddings":{"values":["x"]}}]}`))
+	p := geminiProvider(t, up, embedModels)
+	_, err := p.Embeddings(context.Background(), embedReq("embed", `{"model":"embed","input":"a","encoding_format":"base64"}`))
+	var pe *provider.ProviderError
+	if !errors.As(err, &pe) || pe.StatusCode != http.StatusBadGateway {
+		t.Errorf("err = %v, want ProviderError 502", err)
 	}
 }
 
@@ -361,7 +431,7 @@ func BenchmarkEmbeddingsTranslate(b *testing.B) {
 		b.ReportAllocs()
 		b.SetBytes(int64(len(req)))
 		for b.Loop() {
-			if _, _, err := buildPredictBody(req, m); err != nil {
+			if _, err := buildPredictBody(req, m); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -376,15 +446,20 @@ func BenchmarkEmbeddingsTranslate(b *testing.B) {
 	}
 	batch := predictReply(vals, toks)
 	for _, tc := range []struct {
-		name string
-		body []byte
-		n    int
-	}{{"live_2x256", live, 2}, {"batch_16x768", batch, 16}} {
+		name   string
+		body   []byte
+		n      int
+		base64 bool
+	}{
+		{"live_2x256", live, 2, false},
+		{"batch_16x768", batch, 16, false},
+		{"batch_16x768_base64", batch, 16, true},
+	} {
 		b.Run(fmt.Sprintf("response/%s_%dB", tc.name, len(tc.body)), func(b *testing.B) {
 			b.ReportAllocs()
 			b.SetBytes(int64(len(tc.body)))
 			for b.Loop() {
-				if _, err := translatePredictResponse(tc.body, "embed-gemini", tc.n); err != nil {
+				if _, err := translatePredictResponse(tc.body, "embed-gemini", tc.n, tc.base64); err != nil {
 					b.Fatal(err)
 				}
 			}
