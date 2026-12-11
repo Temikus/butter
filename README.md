@@ -431,7 +431,7 @@ What each family can cache, and what `cache_control_mode` does with the rest:
 
 - `soft` (default) drops a marker the family cannot take, and sends no cache point for it. It drops a `ttl` the family cannot take and keeps the cache point.
 - `strict` answers 400 with no Bedrock call, and names the marker, for example `tools[0].cache_control` or `messages[0].content[0].cache_control.ttl`.
-- Butter decides by family, not by model. A Claude model that cannot cache returns Bedrock's error; list `cache_control` in that alias's `drop_params`.
+- Butter decides by family, not by model. A Claude model that cannot cache returns Bedrock's error; list `cache_control` in that alias's `drop_params`. Injected markers survive `drop_params`, so also remove the alias's `cache_control_injection_points`.
 - Butter does not check Bedrock's limits, such as checkpoints per request or minimum tokens. Bedrock's error passes through.
 
 Injection points add markers for the client, so a client that sends no `cache_control` still gets cache hits:
@@ -489,7 +489,7 @@ App-key usage records `prompt_tokens` and `completion_tokens` for chat, streamin
 | Cohere Embed v4 (`cohere.embed-v4:0`) | one | up to 96 | sent as `output_dimension` | the same header |
 | Titan Text Embeddings v2 (`amazon.titan-embed-text-v2:0`) | one per input, 8 at a time | up to 2048 | sent as `dimensions` | `inputTextTokenCount`, summed |
 
-- `input` is a string or an array of strings. Token arrays and an empty input are a 400.
+- `input` is a string or an array of strings. Token arrays and an empty array are a 400.
 - Cohere's `input_type` is the client's `input_type`, else `search_document`.
 - `encoding_format: base64` returns base64 of little-endian float32, as OpenAI does. Other request fields are ignored.
 - `drop_params` takes `encoding_format`, `dimensions` and `input_type`. A dropped `encoding_format` returns float arrays.
@@ -502,7 +502,6 @@ App-key usage records `prompt_tokens` and `completion_tokens` for chat, streamin
 Bedrock's own errors pass through as they are. These are the ones we have seen, and other limits to know:
 
 - Claude Sonnet 5.5 rejects `tool_choice` `required` and a named function: `type "tool" and "any" are not supported for this model`. Set `forced_tool_choice: auto` on its alias to send them as `auto`. Claude Haiku 4.5 and Nova accept both.
-- Claude Sonnet 5.5 accepted a tool-call follow-up with and without the `thinking_blocks` sent back.
 - Claude Sonnet 5.5's adaptive thinking often returns no reasoning for a simple prompt, even at `high`.
 - Nova 2 Lite returns its reasoning as the text `[REDACTED].`, with no signature.
 - Nova rejects a cache point after a tool, and any cache `ttl`. That is why the family table lists neither.
@@ -513,8 +512,7 @@ Bedrock's own errors pass through as they are. These are the ones we have seen, 
 Butter's request and response fields follow the conventions other OpenAI-compatible proxies use for Bedrock (`reasoning_content`, `thinking_blocks`, `cache_control`, `cache_control_injection_points`). These differences remain:
 
 - Butter picks the structured output path from the family, the Claude version and `structured_output`, not from a per-model table. It does not retry on the tool path when Bedrock rejects the native form. Its output tool is `butter_structured_output`, and it always streams.
-- Butter decides cache support per family, so a model that cannot cache inside a family that can gets Bedrock's error unless its alias drops `cache_control`. An unknown `ttl` is a 400 in both modes.
-- Injection points: `index` must be an integer, client markers over the cap of 4 are not trimmed, and there is no global default `ttl`. A request may send its own points only when `request_injection_points` is on.
+- Injection points: `index` must be an integer, client markers over the cap of 4 are not trimmed, and there is no global default `ttl`.
 - `reasoning_effort: xhigh` and `max` are sent to older Claude with those levels' budgets, and Bedrock answers.
 - A client `thinking` object is not adjusted on Claude older than 4.6: Butter does not raise a budget below 1024, does not set max tokens, and does not turn `adaptive` into a budget.
 - Butter does not drop `thinking` when a tool loop leaves out `thinking_blocks`. Bedrock decides.
