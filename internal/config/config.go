@@ -143,28 +143,92 @@ type ProviderConfig struct {
 	ModelMap       map[string]string `yaml:"model_map,omitempty"`       // Anthropic→Bedrock model ID overrides
 	APIVersion     string            `yaml:"api_version,omitempty"`     // API version query param (Azure OpenAI)
 
-	// Vertex AI fields. CredentialsEnv takes a variable's name, read at
+	// Vertex AI fields; Models, DropParams and AllowUnlistedModels also
+	// apply to Bedrock. CredentialsEnv takes a variable's name, read at
 	// startup. Do not write ${VAR} there: Load expands it, and key JSON
 	// expanded into YAML fails to parse. Set exactly one of CredentialsEnv
 	// and CredentialsFile.
 	Project             string                 `yaml:"project,omitempty"`
 	CredentialsEnv      string                 `yaml:"credentials_env,omitempty"`
 	CredentialsFile     string                 `yaml:"credentials_file,omitempty"`
-	Models              map[string]VertexModel `yaml:"models,omitempty"` // by client-facing alias
+	Models              map[string]ModelConfig `yaml:"models,omitempty"` // by client-facing alias (Vertex, Bedrock)
 	SafetySettings      []map[string]any       `yaml:"safety_settings,omitempty"`
 	SafetySettingsMode  string                 `yaml:"safety_settings_mode,omitempty"` // "default" | "enforce"
 	DropParams          []string               `yaml:"drop_params,omitempty"`
 	AllowUnlistedModels bool                   `yaml:"allow_unlisted_models,omitempty"`
 }
 
-// VertexModel is one alias of a Vertex provider. An absent field inherits
-// the provider value; a set one replaces it, so an empty list clears it.
-type VertexModel struct {
-	ID                 string           `yaml:"id"` // upstream model, optionally "publisher/model"
+// ModelConfig is one alias of a Vertex or Bedrock provider. An absent field
+// inherits the provider value; a set one replaces it, so an empty list
+// clears it. Each provider type rejects the fields it does not use.
+type ModelConfig struct {
+	ID                 string           `yaml:"id"` // Vertex: model, optionally "publisher/model". Bedrock: model or system inference profile ID.
 	Region             string           `yaml:"region,omitempty"`
-	SafetySettings     []map[string]any `yaml:"safety_settings,omitempty"`
-	SafetySettingsMode string           `yaml:"safety_settings_mode,omitempty"`
+	SafetySettings     []map[string]any `yaml:"safety_settings,omitempty"`      // Vertex
+	SafetySettingsMode string           `yaml:"safety_settings_mode,omitempty"` // Vertex
 	DropParams         []string         `yaml:"drop_params,omitempty"`
+	// InferenceProfile (Bedrock) is an inference profile ID or ARN, sent as
+	// the model ID in place of ID. The model family is still read from ID.
+	InferenceProfile string `yaml:"inference_profile,omitempty"`
+
+	// Deprecated Bedrock key names; UseDeprecatedKeys moves them to the
+	// fields above.
+	DeprecatedModelID    string   `yaml:"model_id,omitempty"`               // inference_profile
+	DeprecatedRegion     string   `yaml:"aws_region_name,omitempty"`        // region
+	DeprecatedDropParams []string `yaml:"additional_drop_params,omitempty"` // drop_params
+}
+
+// DeprecatedKey is an old alias key name and the key that replaces it.
+type DeprecatedKey struct{ Old, New string }
+
+// DeprecatedKeysSet returns the old key names the alias sets.
+func (m *ModelConfig) DeprecatedKeysSet() []string {
+	var keys []string
+	if m.DeprecatedModelID != "" {
+		keys = append(keys, "model_id")
+	}
+	if m.DeprecatedRegion != "" {
+		keys = append(keys, "aws_region_name")
+	}
+	if m.DeprecatedDropParams != nil {
+		keys = append(keys, "additional_drop_params")
+	}
+	return keys
+}
+
+// UseDeprecatedKeys moves values set under old key names to their
+// replacements and returns the old keys it moved. An alias that sets both
+// keys of one pair is an error, even when the values are equal.
+func (m *ModelConfig) UseDeprecatedKeys() ([]DeprecatedKey, error) {
+	var used []DeprecatedKey
+	both := func(k DeprecatedKey) error {
+		return fmt.Errorf("%q and %q are both set; keep %q", k.Old, k.New, k.New)
+	}
+	if m.DeprecatedModelID != "" {
+		k := DeprecatedKey{Old: "model_id", New: "inference_profile"}
+		if m.InferenceProfile != "" {
+			return nil, both(k)
+		}
+		m.InferenceProfile, m.DeprecatedModelID = m.DeprecatedModelID, ""
+		used = append(used, k)
+	}
+	if m.DeprecatedRegion != "" {
+		k := DeprecatedKey{Old: "aws_region_name", New: "region"}
+		if m.Region != "" {
+			return nil, both(k)
+		}
+		m.Region, m.DeprecatedRegion = m.DeprecatedRegion, ""
+		used = append(used, k)
+	}
+	if m.DeprecatedDropParams != nil {
+		k := DeprecatedKey{Old: "additional_drop_params", New: "drop_params"}
+		if m.DropParams != nil {
+			return nil, both(k)
+		}
+		m.DropParams, m.DeprecatedDropParams = m.DeprecatedDropParams, nil
+		used = append(used, k)
+	}
+	return used, nil
 }
 
 type KeyConfig struct {

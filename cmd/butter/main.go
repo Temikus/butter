@@ -345,18 +345,11 @@ func registerOthers(registry *provider.Registry, providers map[string]config.Pro
 		case "perplexity":
 			registry.Register(perplexity.New(provCfg.BaseURL, httpClient))
 		case "bedrock":
-			opts := []func(*awsconfig.LoadOptions) error{}
-			if provCfg.Region != "" {
-				opts = append(opts, awsconfig.WithRegion(provCfg.Region))
-			}
-			if provCfg.AWSProfile != "" {
-				opts = append(opts, awsconfig.WithSharedConfigProfile(provCfg.AWSProfile))
-			}
-			awsCfg, err := awsconfig.LoadDefaultConfig(context.Background(), opts...)
+			p, err := newBedrockProvider(name, provCfg, logger)
 			if err != nil {
-				return fmt.Errorf("provider %q: loading AWS config: %w", name, err)
+				return err
 			}
-			registry.Register(bedrock.New(awsCfg, provCfg.ModelMap))
+			registry.Register(p)
 		case "azureopenai":
 			if provCfg.APIVersion == "" {
 				return fmt.Errorf("provider %q: azureopenai requires api_version", name)
@@ -408,6 +401,12 @@ func newVertexProvider(name string, provCfg config.ProviderConfig, httpClient *h
 	}
 	models := make(map[string]vertex.ModelConfig, len(provCfg.Models))
 	for alias, m := range provCfg.Models {
+		if m.InferenceProfile != "" {
+			return nil, fmt.Errorf("vertex provider %q: model %q: %q is not supported", name, alias, "inference_profile")
+		}
+		if old := m.DeprecatedKeysSet(); len(old) > 0 {
+			return nil, fmt.Errorf("vertex provider %q: model %q: %q is not supported", name, alias, old[0])
+		}
 		ms, err := safetyJSON(m.SafetySettings)
 		if err != nil {
 			return nil, fmt.Errorf("vertex provider %q: model %q: safety_settings: %w", name, alias, err)
@@ -434,6 +433,79 @@ func newVertexProvider(name string, provCfg config.ProviderConfig, httpClient *h
 		AllowUnlistedModels: provCfg.AllowUnlistedModels,
 		Logger:              logger,
 	}, httpClient)
+}
+
+// newBedrockProvider maps a config entry to bedrock.Config, moving the
+// deprecated alias keys to their replacements with one warning per use.
+// bedrock.NewFromConfig checks aliases and regions.
+func newBedrockProvider(name string, provCfg config.ProviderConfig, logger *slog.Logger) (*bedrock.Provider, error) {
+	for _, f := range []struct {
+		key string
+		set bool
+	}{
+		{"safety_settings", provCfg.SafetySettings != nil},
+		{"safety_settings_mode", provCfg.SafetySettingsMode != ""},
+		{"project", provCfg.Project != ""},
+		{"credentials_env", provCfg.CredentialsEnv != ""},
+		{"credentials_file", provCfg.CredentialsFile != ""},
+	} {
+		if f.set {
+			return nil, fmt.Errorf("bedrock provider %q: %q is not supported", name, f.key)
+		}
+	}
+	models := make(map[string]bedrock.ModelConfig, len(provCfg.Models))
+	aliases := make([]string, 0, len(provCfg.Models))
+	for alias := range provCfg.Models {
+		aliases = append(aliases, alias)
+	}
+	slices.Sort(aliases) // stable warning order
+	for _, alias := range aliases {
+		m := provCfg.Models[alias]
+		if m.SafetySettings != nil || m.SafetySettingsMode != "" {
+			key := "safety_settings"
+			if m.SafetySettings == nil {
+				key = "safety_settings_mode"
+			}
+			return nil, fmt.Errorf("bedrock provider %q: model %q: %q is not supported", name, alias, key)
+		}
+		used, err := m.UseDeprecatedKeys()
+		if err != nil {
+			return nil, fmt.Errorf("bedrock provider %q: model %q: %w", name, alias, err)
+		}
+		for _, k := range used {
+			logger.Warn(fmt.Sprintf("provider %q model %q: %q is deprecated, use %q", name, alias, k.Old, k.New))
+		}
+		models[alias] = bedrock.ModelConfig{
+			ID:               m.ID,
+			InferenceProfile: m.InferenceProfile,
+			Region:           m.Region,
+			DropParams:       m.DropParams,
+		}
+	}
+
+	opts := []func(*awsconfig.LoadOptions) error{}
+	if provCfg.Region != "" {
+		opts = append(opts, awsconfig.WithRegion(provCfg.Region))
+	}
+	if provCfg.AWSProfile != "" {
+		opts = append(opts, awsconfig.WithSharedConfigProfile(provCfg.AWSProfile))
+	}
+	awsCfg, err := awsconfig.LoadDefaultConfig(context.Background(), opts...)
+	if err != nil {
+		return nil, fmt.Errorf("provider %q: loading AWS config: %w", name, err)
+	}
+	p, err := bedrock.NewFromConfig(bedrock.Config{
+		AWS:                 awsCfg,
+		Region:              provCfg.Region,
+		ModelMap:            provCfg.ModelMap,
+		Models:              models,
+		DropParams:          provCfg.DropParams,
+		AllowUnlistedModels: provCfg.AllowUnlistedModels,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("bedrock provider %q: %w", name, err)
+	}
+	return p, nil
 }
 
 // safetyJSON keeps nil as nil (inherit) and an empty list as [] (clear).
