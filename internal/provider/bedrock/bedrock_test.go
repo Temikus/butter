@@ -451,9 +451,9 @@ func TestUpstreamUnreachable(t *testing.T) {
 	check("/v1/messages stream", err)
 }
 
-// The seams are stubs until their tasks fill them: a listed model reaches a
-// seam and gets 501; nothing reaches Bedrock.
-func TestChatAndEmbeddingsStubs(t *testing.T) {
+// A listed model with an invalid request gets 400 and an unlisted one 404,
+// before any call to Bedrock.
+func TestChatRejectedBeforeUpstream(t *testing.T) {
 	s := bedrocktest.New(t, nil)
 	p := mockProvider(t, s, Config{Models: map[string]ModelConfig{"nova": {ID: "amazon.nova-2-lite-v1:0"}}})
 	ctx := context.Background()

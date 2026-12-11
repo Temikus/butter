@@ -26,7 +26,8 @@ import (
 // ToolUseBlockStart, ToolUseBlockDelta and ConverseStreamMetadataEvent.
 // Not confirmed there: that a reasoning signature comes as its own delta
 // after the block's text, that redacted reasoning is a block of its own,
-// and that a tool call with no input sends no toolUse delta. L1 checks them.
+// and that a tool call with no input sends no toolUse delta. Only a live
+// Bedrock call can confirm them.
 
 // loadEvents reads a stream fixture: a JSON array of {type, payload}.
 func loadEvents(t testing.TB, name string) []bedrocktest.StreamEvent {

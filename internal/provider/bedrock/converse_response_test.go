@@ -25,7 +25,8 @@ import (
 // Converse "Response Syntax", ContentBlock, ReasoningContentBlock,
 // ReasoningTextBlock, ToolUseBlock and TokenUsage. Not confirmed there:
 // that inputTokens excludes cache read and write tokens. An AWS blog post
-// on Bedrock prompt caching shows it for Claude on Converse; L1 checks it.
+// on Bedrock prompt caching shows it for Claude on Converse, and a live
+// Bedrock call with Claude confirmed it for cache reads.
 
 // testRequest is a minimal Converse request, so tests do not depend on the
 // request translator.
