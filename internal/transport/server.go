@@ -744,6 +744,21 @@ func (s *Server) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 		s.chain.RunPostHTTP(pctx)
 	}
 
+	// Async usage tracking — never blocks the response path. The engine does
+	// not set pctx.Model for embeddings, so the model comes from the request
+	// body, read in the goroutine without decoding the inputs.
+	if s.appKeyStore != nil {
+		if key, ok := appkey.FromContext(r.Context()); ok {
+			reqBody := body
+			rawBody := resp.RawBody
+			store := s.appKeyStore
+			go func() {
+				pt, _ := appkey.ExtractUsage(rawBody)
+				store.RecordRequest(key, topLevelString(reqBody, modelKey), false, pt, 0)
+			}()
+		}
+	}
+
 	for k, vs := range resp.Headers {
 		switch k {
 		case "Content-Length", "Transfer-Encoding", "Content-Type":
@@ -806,6 +821,11 @@ func (s *Server) readLimitedBody(w http.ResponseWriter, r *http.Request) ([]byte
 }
 
 func (s *Server) writeError(w http.ResponseWriter, status int, msg string) {
+	// A provider may report a status that is not one (0 on a transport
+	// failure); WriteHeader panics on it, so the client would get EOF.
+	if status < 100 || status > 599 {
+		status = http.StatusBadGateway
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_, _ = fmt.Fprintf(w, `{"error":{"message":%q,"type":"proxy_error"}}`, msg) //nolint:gosec // G705: application/json response; %q escapes the value and it is never served as HTML. #nosec G705

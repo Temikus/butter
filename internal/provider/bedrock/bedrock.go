@@ -29,37 +29,72 @@ var defaultModelMap = map[string]string{
 	"claude-3-haiku-20240307":    "anthropic.claude-3-haiku-20240307-v1:0",
 }
 
-// Provider implements the Bedrock provider for Anthropic Claude models.
+// Provider is the AWS Bedrock provider: Anthropic Messages on /v1/messages
+// (InvokeModel), chat through Converse and embeddings through InvokeModel.
 type Provider struct {
-	client   *bedrockruntime.Client
-	modelMap map[string]string
+	modelMap      map[string]string // /v1/messages: Anthropic ID -> Bedrock ID
+	defaultRegion string
+	defaultClient *bedrockruntime.Client
+	clients       map[string]*bedrockruntime.Client // by region; shared by aliases
+	models        map[string]*model                 // by alias
+
+	allowUnlisted    bool
+	unlistedDefaults model // provider-level values for unlisted names
 }
 
-// New creates a new Bedrock provider with the given AWS config and optional
-// model ID overrides. The awsCfg should be loaded via config.LoadDefaultConfig
-// with the appropriate region and credentials.
+// New creates a provider with no aliases, for /v1/messages only. The
+// awsCfg should be loaded via config.LoadDefaultConfig with the region and
+// credentials to use.
 func New(awsCfg aws.Config, modelOverrides map[string]string) *Provider {
+	// Without Region or Models, NewFromConfig has nothing to reject.
+	p, err := NewFromConfig(Config{AWS: awsCfg, ModelMap: modelOverrides})
+	if err != nil {
+		panic("bedrock.New: " + err.Error())
+	}
+	return p
+}
+
+// NewFromConfig validates cfg and builds one client per region in use.
+func NewFromConfig(cfg Config) (*Provider, error) {
+	region := cfg.AWS.Region
+	if cfg.Region != "" {
+		if !validRegion(cfg.Region) {
+			return nil, fmt.Errorf("region %q is not a valid AWS region", cfg.Region)
+		}
+		region = cfg.Region
+	}
+
 	// Merge default map with overrides (overrides take precedence).
-	merged := make(map[string]string, len(defaultModelMap)+len(modelOverrides))
+	merged := make(map[string]string, len(defaultModelMap)+len(cfg.ModelMap))
 	for k, v := range defaultModelMap {
 		merged[k] = v
 	}
-	for k, v := range modelOverrides {
+	for k, v := range cfg.ModelMap {
 		merged[k] = v
 	}
 
-	return &Provider{
-		client:   bedrockruntime.NewFromConfig(awsCfg),
-		modelMap: merged,
+	p := &Provider{
+		modelMap:      merged,
+		defaultRegion: region,
+		clients:       make(map[string]*bedrockruntime.Client),
+		allowUnlisted: cfg.AllowUnlistedModels,
 	}
+	p.defaultClient = p.client(cfg.AWS, region)
+	if err := p.buildModels(cfg); err != nil {
+		return nil, err
+	}
+	return p, nil
 }
 
 func (p *Provider) Name() string { return "bedrock" }
 
-// SupportsOperation returns false for all standard operations. Bedrock is
-// discovered as an Anthropic-native failover target via the AnthropicNativeHandler
-// interface, not through the standard dispatch path.
-func (p *Provider) SupportsOperation(_ provider.Operation) bool {
+// SupportsOperation reports chat and embeddings. /v1/messages goes through
+// the AnthropicNativeHandler interface instead.
+func (p *Provider) SupportsOperation(op provider.Operation) bool {
+	switch op {
+	case provider.OpChatCompletion, provider.OpChatCompletionStream, provider.OpEmbeddings:
+		return true
+	}
 	return false
 }
 
@@ -89,15 +124,15 @@ func (p *Provider) HandleAnthropicNative(ctx context.Context, body []byte, _ htt
 		return nil, fmt.Errorf("parsing request body: %w", err)
 	}
 
-	bedrockModel := p.MapModel(partial.Model)
+	client, bedrockModel := p.messagesTarget(partial.Model)
 
 	// Bedrock requires anthropic_version but rejects model/stream in the body.
 	body = prepareBedrockBody(body)
 
 	if partial.Stream {
-		return p.invokeStream(ctx, bedrockModel, body)
+		return invokeStream(ctx, client, bedrockModel, body)
 	}
-	return p.invoke(ctx, bedrockModel, body)
+	return invoke(ctx, client, bedrockModel, body)
 }
 
 // prepareBedrockBody transforms an Anthropic Messages API body for Bedrock:
@@ -121,18 +156,15 @@ func prepareBedrockBody(body []byte) []byte {
 }
 
 // invoke handles non-streaming InvokeModel calls.
-func (p *Provider) invoke(ctx context.Context, modelID string, body []byte) (*http.Response, error) {
-	output, err := p.client.InvokeModel(ctx, &bedrockruntime.InvokeModelInput{
+func invoke(ctx context.Context, client *bedrockruntime.Client, modelID string, body []byte) (*http.Response, error) {
+	output, err := client.InvokeModel(ctx, &bedrockruntime.InvokeModelInput{
 		ModelId:     aws.String(modelID),
 		Body:        body,
 		ContentType: aws.String("application/json"),
 		Accept:      aws.String("application/json"),
 	})
 	if err != nil {
-		return nil, &provider.ProviderError{
-			StatusCode: errorStatusCode(err),
-			Message:    err.Error(),
-		}
+		return nil, awsError(err)
 	}
 
 	return &http.Response{
@@ -144,18 +176,15 @@ func (p *Provider) invoke(ctx context.Context, modelID string, body []byte) (*ht
 
 // invokeStream handles streaming InvokeModelWithResponseStream calls.
 // It converts Bedrock's event-stream binary framing to SSE text format.
-func (p *Provider) invokeStream(ctx context.Context, modelID string, body []byte) (*http.Response, error) {
-	output, err := p.client.InvokeModelWithResponseStream(ctx, &bedrockruntime.InvokeModelWithResponseStreamInput{
+func invokeStream(ctx context.Context, client *bedrockruntime.Client, modelID string, body []byte) (*http.Response, error) {
+	output, err := client.InvokeModelWithResponseStream(ctx, &bedrockruntime.InvokeModelWithResponseStreamInput{
 		ModelId:     aws.String(modelID),
 		Body:        body,
 		ContentType: aws.String("application/json"),
 		Accept:      aws.String("application/json"),
 	})
 	if err != nil {
-		return nil, &provider.ProviderError{
-			StatusCode: errorStatusCode(err),
-			Message:    err.Error(),
-		}
+		return nil, awsError(err)
 	}
 
 	pr, pw := io.Pipe()
@@ -204,30 +233,33 @@ func (p *Provider) invokeStream(ctx context.Context, modelID string, body []byte
 	}, nil
 }
 
-// ChatCompletion is not supported in Phase 2 (Bedrock only serves as an
-// Anthropic-native failover target via HandleAnthropicNative).
-func (p *Provider) ChatCompletion(_ context.Context, _ *provider.ChatRequest) (*provider.ChatResponse, error) {
-	return nil, fmt.Errorf("bedrock: ChatCompletion not implemented; use HandleAnthropicNative")
-}
-
-func (p *Provider) ChatCompletionStream(_ context.Context, _ *provider.ChatRequest) (provider.Stream, error) {
-	return nil, fmt.Errorf("bedrock: ChatCompletionStream not implemented; use HandleAnthropicNative")
-}
-
 func (p *Provider) Passthrough(_ context.Context, _, _ string, _ io.Reader, _ http.Header) (*http.Response, error) {
 	return nil, fmt.Errorf("bedrock: Passthrough not implemented; use HandleAnthropicNative")
 }
 
-// errorStatusCode extracts an HTTP status code from an AWS SDK error.
-// Returns 502 as a generic proxy error if the status code can't be determined.
+// awsError maps an AWS SDK error to a ProviderError with the upstream
+// status, so failover and retry see 429 and 5xx as for other providers.
+func awsError(err error) error {
+	return &provider.ProviderError{StatusCode: errorStatusCode(err), Message: err.Error()}
+}
+
+// errorStatusCode extracts an HTTP status code from an AWS SDK error: the
+// upstream's error status, else 504 for a timeout and 502 for the rest.
 func errorStatusCode(err error) int {
 	// AWS SDK errors implement smithy.APIError wrapping an HTTP response.
 	type httpErr interface {
 		HTTPStatusCode() int
 	}
 	var he httpErr
-	if errors.As(err, &he) {
+	if errors.As(err, &he) && he.HTTPStatusCode() >= 400 {
 		return he.HTTPStatusCode()
 	}
-	return 502
+	// No error status: a transport failure (status 0) or a failure after a
+	// 2xx/3xx reply (bad JSON, a stalled body). Passing 200 on would send
+	// the client a success and skip failover.
+	var te interface{ Timeout() bool }
+	if errors.As(err, &te) && te.Timeout() {
+		return http.StatusGatewayTimeout // includes the shared client's idle timeout
+	}
+	return http.StatusBadGateway
 }

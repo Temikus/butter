@@ -70,13 +70,43 @@ providers:
   #     - key: "${GEMINI_API_KEY}"
   #       weight: 1
 
+  # AWS Bedrock. Chat (Claude, Nova) goes through Converse, embeddings
+  # (Cohere Embed v3/v4, Titan Text Embeddings v2) through InvokeModel.
+  # Clients call the aliases under models; an unlisted chat or embeddings
+  # model name is refused unless allow_unlisted_models. See README "AWS Bedrock".
   # bedrock:
-  #   region: us-east-1                   # AWS region for Bedrock
+  #   region: us-east-1                   # default region for the aliases
   #   # aws_profile: my-profile           # Optional: AWS shared config profile
   #   # credential_mode: stored           # "stored" (default) | "passthrough"
-  #   # model_map:                        # Optional: override Anthropic → Bedrock model IDs
-  #   #   claude-3-5-sonnet-20241022: anthropic.claude-3-5-sonnet-20241022-v2:0
   #   # keys: []                          # Bedrock uses IAM auth, not API keys
+  #   # max_attempts: 1                   # AWS SDK attempts per call (SDK default 3); butter's retry_on repeats each
+  #   # timeout: 60s                      # idle timeout for Bedrock calls, in place of server.write_timeout
+  #   # cache_control_mode: soft          # "soft" (default): drop a cache marker the family can't take | "strict": 400
+  #   # drop_params: [seed]               # request fields removed before translation; an alias list replaces this one
+  #   # thinking_budgets: {low: 1024, medium: 2048, high: 4096}  # Claude older than 4.6; each >= 1024
+  #   # model_map:                        # /v1/messages only: Anthropic → Bedrock model IDs
+  #   #   claude-3-5-sonnet-20241022: anthropic.claude-3-5-sonnet-20241022-v2:0
+  #   models:
+  #     claude-sonnet:
+  #       id: us.anthropic.claude-sonnet-5-5            # model or system inference profile ID; sets the family
+  #       # forced_tool_choice: auto      # send tool_choice required / named as auto (the model rejects forced tools)
+  #     claude-haiku:
+  #       id: us.anthropic.claude-haiku-4-5-20251001-v1:0
+  #       cache_control_injection_points: # cache markers butter adds to each chat request
+  #         - {location: message, role: system}
+  #         - {location: message, index: -1, control: {type: ephemeral, ttl: 1h}}
+  #       # request_injection_points: true  # let a request send its own cache_control_injection_points
+  #     nova-lite:
+  #       id: us.amazon.nova-2-lite-v1:0
+  #       region: us-west-2               # per-alias region overrides the default
+  #       # structured_output: tool       # "native" | "tool"; default tool for Nova and Claude older than 4.5
+  #     embed-cohere:
+  #       id: cohere.embed-v4:0           # still names the family when inference_profile is set
+  #       inference_profile: arn:aws:bedrock:us-west-2:<account-id>:application-inference-profile/<profile-id>
+  #       region: us-west-2               # must match the ARN's region
+  #       drop_params: [encoding_format, dimensions]
+  #     embed-titan:
+  #       id: amazon.titan-embed-text-v2:0
 
   # azureopenai:                                                              # Azure OpenAI
   #   base_url: https://myresource.openai.azure.com/openai/deployments/gpt-4o # Include deployment path
@@ -148,6 +178,11 @@ routing:
     #   providers: [vertex-team-a, vertex-fallbacks]
     # "claude-sonnet-team-a":
     #   providers: [vertex-team-a, vertex-fallbacks]
+    # Bedrock aliases route like any model name.
+    # "claude-sonnet":
+    #   providers: [bedrock]
+    # "embed-titan":
+    #   providers: [bedrock]
 
   failover:
     enabled: true

@@ -12,6 +12,22 @@ import (
 	"github.com/temikus/butter/internal/config"
 )
 
+// A provider error with no valid HTTP status must not reach WriteHeader,
+// which panics below 100 and drops the connection.
+func TestWriteErrorClampsStatus(t *testing.T) {
+	s := &Server{}
+	for status, want := range map[int]int{0: 502, -1: 502, 99: 502, 600: 502, 100: 100, 429: 429, 599: 599} {
+		w := httptest.NewRecorder()
+		s.writeError(w, status, "boom")
+		if w.Code != want {
+			t.Errorf("writeError(%d): status %d, want %d", status, w.Code, want)
+		}
+		if !strings.Contains(w.Body.String(), `"message":"boom"`) {
+			t.Errorf("writeError(%d): body %q", status, w.Body.String())
+		}
+	}
+}
+
 // TestNewServerAppliesHardeningConfig asserts the slowloris-relevant fields
 // reach the http.Server from config, and that a zero value falls back to the
 // documented default rather than to net/http's implicit "no limit".

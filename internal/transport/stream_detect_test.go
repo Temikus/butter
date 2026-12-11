@@ -129,6 +129,28 @@ func TestIsStreamRequest(t *testing.T) {
 	}
 }
 
+func TestTopLevelString(t *testing.T) {
+	tests := []struct{ body, want string }{
+		{`{"model":"m1","input":"x"}`, "m1"},
+		{` { "input" : ["a"] , "model" : "m2" } `, "m2"},
+		{`{"input":{"model":"inner"},"model":"outer"}`, "outer"},
+		{`{"input":"\"model\":\"fake\"","model":"real"}`, "real"},
+		{`{"model":"first","model":"last"}`, "last"},
+		{`{"model":"a\"b\\c"}`, `a"b\c`},
+		{`{"model":7}`, ""},
+		{`{"model":null}`, ""},
+		{`{"input":"x"}`, ""},
+		{`["model","m"]`, ""},
+		{`{"model":"unterminated`, ""},
+		{``, ""},
+	}
+	for _, tt := range tests {
+		if got := topLevelString([]byte(tt.body), modelKey); got != tt.want {
+			t.Errorf("topLevelString(%s) = %q, want %q", tt.body, got, tt.want)
+		}
+	}
+}
+
 func BenchmarkIsStreamRequest(b *testing.B) {
 	bodies := [][]byte{
 		[]byte(`{"model":"gpt-4","messages":[{"role":"user","content":"hi"}],"stream":true}`),

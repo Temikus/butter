@@ -1,0 +1,30 @@
+{
+  "alias": {"id": "us.anthropic.claude-sonnet-5-5"},
+  "openai": {
+    "model": "m",
+    "messages": [
+      {"role": "system", "content": [{"type": "text", "text": "Long context", "cache_control": {"type": "ephemeral", "ttl": "1h"}}]},
+      {"role": "system", "content": "Second system", "cache_control": {"type": "ephemeral"}},
+      {"role": "user", "content": [
+        {"type": "text", "text": "doc", "cache_control": {"type": "ephemeral"}},
+        {"type": "text", "text": "question"}
+      ]},
+      {"role": "assistant", "content": "ok", "cache_control": {"type": "ephemeral", "ttl": "5m"}},
+      {"role": "user", "content": "go"}
+    ]
+  },
+  "include_usage": false,
+  "converse": {
+    "system": [
+      {"text": "Long context"},
+      {"cachePoint": {"type": "default", "ttl": "1h"}},
+      {"text": "Second system"},
+      {"cachePoint": {"type": "default"}}
+    ],
+    "messages": [
+      {"role": "user", "content": [{"text": "doc"}, {"cachePoint": {"type": "default"}}, {"text": "question"}]},
+      {"role": "assistant", "content": [{"text": "ok"}, {"cachePoint": {"type": "default", "ttl": "5m"}}]},
+      {"role": "user", "content": [{"text": "go"}]}
+    ]
+  }
+}

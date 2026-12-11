@@ -1,0 +1,13 @@
+[
+  {"type": "messageStart", "payload": {"role": "assistant"}},
+  {"type": "contentBlockDelta", "payload": {"contentBlockIndex": 0, "delta": {"reasoningContent": {"text": "First, "}}}},
+  {"type": "contentBlockDelta", "payload": {"contentBlockIndex": 0, "delta": {"reasoningContent": {"text": "add."}}}},
+  {"type": "contentBlockDelta", "payload": {"contentBlockIndex": 0, "delta": {"reasoningContent": {"signature": "sig-one"}}}},
+  {"type": "contentBlockStop", "payload": {"contentBlockIndex": 0}},
+  {"type": "contentBlockDelta", "payload": {"contentBlockIndex": 1, "delta": {"reasoningContent": {"redactedContent": "c2VjcmV0"}}}},
+  {"type": "contentBlockStop", "payload": {"contentBlockIndex": 1}},
+  {"type": "contentBlockDelta", "payload": {"contentBlockIndex": 2, "delta": {"text": "4"}}},
+  {"type": "contentBlockStop", "payload": {"contentBlockIndex": 2}},
+  {"type": "messageStop", "payload": {"stopReason": "end_turn"}},
+  {"type": "metadata", "payload": {"usage": {"inputTokens": 28, "outputTokens": 253, "totalTokens": 3779, "cacheReadInputTokens": 1898, "cacheWriteInputTokens": 1600}, "metrics": {"latencyMs": 900}}}
+]

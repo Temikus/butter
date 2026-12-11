@@ -1,0 +1,28 @@
+{
+  "alias": {"id": "amazon.nova-2-lite-v1:0"},
+  "openai": {
+    "model": "m",
+    "messages": [{"role": "user", "content": "Pick a colour."}],
+    "response_format": {
+      "type": "json_schema",
+      "json_schema": {
+        "name": "colour",
+        "description": "A colour",
+        "strict": true,
+        "schema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}
+      }
+    }
+  },
+  "include_usage": false,
+  "converse": {
+    "messages": [{"role": "user", "content": [{"text": "Pick a colour."}]}],
+    "toolConfig": {
+      "tools": [{"toolSpec": {
+        "name": "butter_structured_output",
+        "description": "A colour",
+        "inputSchema": {"json": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}}
+      }}],
+      "toolChoice": {"tool": {"name": "butter_structured_output"}}
+    }
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "output": {
+    "message": {
+      "role": "assistant",
+      "content": [
+        {"text": "Here is the record."},
+        {"toolUse": {"toolUseId": "tooluse_o", "name": "butter_structured_output", "input": {"name":"Ada","id":12345678901234567890,"tags":["math"]}}}
+      ]
+    }
+  },
+  "stopReason": "tool_use",
+  "usage": {"inputTokens": 50, "outputTokens": 20, "totalTokens": 70},
+  "metrics": {"latencyMs": 300}
+}

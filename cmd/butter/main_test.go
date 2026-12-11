@@ -84,12 +84,18 @@ func writeFile(t *testing.T, name string, data []byte) string {
 // registerProviders, as main does.
 func loadProviders(t *testing.T, providersYAML string) (*provider.Registry, error) {
 	t.Helper()
+	return loadProvidersLog(t, providersYAML, io.Discard)
+}
+
+// loadProvidersLog is loadProviders with startup logs written to logOut.
+func loadProvidersLog(t *testing.T, providersYAML string, logOut io.Writer) (*provider.Registry, error) {
+	t.Helper()
 	cfg, err := config.Load(writeFile(t, "config.yaml", []byte("providers:\n"+providersYAML)))
 	if err != nil {
 		t.Fatalf("config.Load: %v", err)
 	}
 	registry := provider.NewRegistry()
-	closers, err := registerProviders(registry, cfg.Providers, provider.NewHTTPClient(time.Minute), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	closers, err := registerProviders(registry, cfg.Providers, provider.NewHTTPClient(time.Minute), slog.New(slog.NewTextHandler(logOut, nil)))
 	t.Cleanup(func() {
 		for _, c := range closers {
 			_ = c.Close()
