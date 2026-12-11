@@ -211,16 +211,19 @@ func TestNewFromConfigErrors(t *testing.T) {
 		}, `model "x": inference_profile is in region "us-west-2", but the alias uses "us-east-1"`},
 		{"malformed ARN", func(c *Config) {
 			c.Models["x"] = ModelConfig{ID: "cohere.embed-v4:0", InferenceProfile: "arn:aws:bedrock"}
-		}, `model "x": inference_profile "arn:aws:bedrock" is not a valid ARN`},
+		}, `model "x": inference_profile "arn:aws:bedrock" is not a Bedrock ARN (arn:<partition>:bedrock:<region>:<account>:<resource>)`},
 		{"ARN no partition", func(c *Config) {
 			c.Models["x"] = ModelConfig{ID: "cohere.embed-v4:0", InferenceProfile: "arn::bedrock:us-east-1:123456789012:inference-profile/p"}
 		}, `model "x": inference_profile "arn::bedrock:`},
 		{"ARN other service", func(c *Config) {
 			c.Models["x"] = ModelConfig{ID: "cohere.embed-v4:0", InferenceProfile: "arn:aws:s3:us-east-1:123456789012:inference-profile/p"}
 		}, `model "x": inference_profile "arn:aws:s3:`},
+		{"SageMaker endpoint ARN", func(c *Config) {
+			c.Models["x"] = ModelConfig{ID: "cohere.embed-v4:0", InferenceProfile: "arn:aws:sagemaker:us-east-1:123456789012:endpoint/e"}
+		}, `model "x": inference_profile "arn:aws:sagemaker:us-east-1:123456789012:endpoint/e" is not a Bedrock ARN (arn:<partition>:bedrock:<region>:<account>:<resource>)`},
 		{"ARN no resource", func(c *Config) {
 			c.Models["x"] = ModelConfig{ID: "cohere.embed-v4:0", InferenceProfile: "arn:aws:bedrock:us-east-1:123456789012:"}
-		}, `model "x": inference_profile "arn:aws:bedrock:us-east-1:123456789012:" is not a valid ARN`},
+		}, `model "x": inference_profile "arn:aws:bedrock:us-east-1:123456789012:" is not a Bedrock ARN (arn:<partition>:bedrock:<region>:<account>:<resource>)`},
 		{"no region anywhere", func(c *Config) { c.AWS.Region, c.Region = "", "" }, `model "claude": no region`},
 		{"unlisted with no region", func(c *Config) {
 			c.AWS.Region, c.Region, c.Models, c.AllowUnlistedModels = "", "", nil, true

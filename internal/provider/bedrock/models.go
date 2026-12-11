@@ -637,7 +637,7 @@ func arnRegion(s string) (region string, isARN bool, err error) {
 	}
 	parts := strings.SplitN(s, ":", 6)
 	if len(parts) < 6 || parts[1] == "" || parts[2] != "bedrock" || parts[3] == "" || parts[5] == "" {
-		return "", true, fmt.Errorf("inference_profile %q is not a valid ARN", s)
+		return "", true, fmt.Errorf("inference_profile %q is not a Bedrock ARN (arn:<partition>:bedrock:<region>:<account>:<resource>)", s)
 	}
 	return parts[3], true, nil
 }
