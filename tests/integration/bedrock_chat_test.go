@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -23,25 +22,14 @@ import (
 // the bedrocktest mock, through Converse and ConverseStream. Replies are the
 // provider's unit-test fixtures, so both levels read the same shapes.
 
-const bedrockChatTestdata = "../../internal/provider/bedrock/testdata/"
-
-func bedrockChatFixture(t testing.TB, name string) string {
-	t.Helper()
-	b, err := os.ReadFile(bedrockChatTestdata + name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return string(b)
-}
-
 // bedrockChatEvents reads a stream fixture: a JSON array of {type, payload}.
-func bedrockChatEvents(t testing.TB, fixture string) []bedrocktest.StreamEvent {
+func bedrockChatEvents(t testing.TB, fixture []byte) []bedrocktest.StreamEvent {
 	t.Helper()
 	var raw []struct {
 		Type    string          `json:"type"`
 		Payload json.RawMessage `json:"payload"`
 	}
-	if err := json.Unmarshal([]byte(fixture), &raw); err != nil {
+	if err := json.Unmarshal(fixture, &raw); err != nil {
 		t.Fatalf("stream fixture: %v", err)
 	}
 	evs := make([]bedrocktest.StreamEvent, len(raw))
@@ -180,7 +168,7 @@ func bedrockChatMessage(t *testing.T, body map[string]any) (map[string]any, stri
 }
 
 func TestBedrockChat_NonStreaming(t *testing.T) {
-	mock := bedrockChatMock(t, bedrockChatFixture(t, "response-text.json"), nil)
+	mock := bedrockChatMock(t, string(bedrockFixture(t, "response-text.json")), nil)
 	butter := bedrockChatServer(t, mock)
 
 	status, raw := post(t, butter.URL+"/v1/chat/completions",
@@ -210,7 +198,7 @@ func TestBedrockChat_NonStreaming(t *testing.T) {
 }
 
 func TestBedrockChat_Streaming(t *testing.T) {
-	mock := bedrockChatMock(t, "", bedrockChatEvents(t, bedrockChatFixture(t, "stream-text.json")))
+	mock := bedrockChatMock(t, "", bedrockChatEvents(t, bedrockFixture(t, "stream-text.json")))
 	butter := bedrockChatServer(t, mock)
 
 	status, raw := post(t, butter.URL+"/v1/chat/completions",
@@ -269,8 +257,8 @@ func TestBedrockChat_AliasTargets(t *testing.T) {
 				body = `{"model":"` + tt.alias + `","stream":true,"messages":[{"role":"user","content":"hi"}]}`
 			}
 			t.Run(name, func(t *testing.T) {
-				mock := bedrockChatMock(t, bedrockChatFixture(t, "response-text.json"),
-					bedrockChatEvents(t, bedrockChatFixture(t, "stream-text.json")))
+				mock := bedrockChatMock(t, string(bedrockFixture(t, "response-text.json")),
+					bedrockChatEvents(t, bedrockFixture(t, "stream-text.json")))
 				butter := bedrockChatServer(t, mock)
 				if status, raw := post(t, butter.URL+"/v1/chat/completions", body, nil); status != http.StatusOK {
 					t.Fatalf("status %d: %s", status, raw)
@@ -341,7 +329,7 @@ func TestBedrockChat_ToolRoundTripWithThinking(t *testing.T) {
 				`[{"type":"thinking","thinking":"Need the weather.","signature":"sig-w"}]`)
 
 			mock.SetHandler(func(bedrocktest.Call) bedrocktest.Reply {
-				return bedrocktest.JSON(bedrockChatFixture(t, "response-text.json"))
+				return bedrocktest.JSON(string(bedrockFixture(t, "response-text.json")))
 			})
 			tc, _ := json.Marshal(toolCalls)
 			tb, _ := json.Marshal(thinking)
@@ -619,8 +607,8 @@ func TestBedrockChat_StreamErrorEvent(t *testing.T) {
 // stream_options: the transport adds include_usage, and Bedrock's usage
 // chunk (with cache tokens) is what gets recorded.
 func TestBedrockChat_AppKeyUsage(t *testing.T) {
-	mock := bedrockChatMock(t, bedrockChatFixture(t, "response-text.json"),
-		bedrockChatEvents(t, bedrockChatFixture(t, "stream-reasoning.json")))
+	mock := bedrockChatMock(t, string(bedrockFixture(t, "response-text.json")),
+		bedrockChatEvents(t, bedrockFixture(t, "stream-reasoning.json")))
 	butter := bedrockChatServer(t, mock)
 	key := vendKey(t, butter.URL)
 	hdr := http.Header{"X-Butter-App-Key": {key}}
@@ -656,8 +644,8 @@ func TestBedrockChat_AppKeyUsage(t *testing.T) {
 // benchBedrockChat posts body in a loop. Converse answers with the reply
 // fixture, ConverseStream with stream-text.json.
 func benchBedrockChat(b *testing.B, reply, body string) {
-	mock := bedrockChatMock(b, bedrockChatFixture(b, reply),
-		bedrockChatEvents(b, bedrockChatFixture(b, "stream-text.json")))
+	mock := bedrockChatMock(b, string(bedrockFixture(b, reply)),
+		bedrockChatEvents(b, bedrockFixture(b, "stream-text.json")))
 	mock.StopLogging()
 	awsCfg := mock.AWSConfig("us-east-1")
 	// The production client. With Go's http.Transport default of 2 idle

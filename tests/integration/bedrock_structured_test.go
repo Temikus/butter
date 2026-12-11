@@ -82,7 +82,7 @@ func TestBedrockStructured_NovaForcedTool(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			// The body fixture also has a text block: the body drops it.
-			mock := bedrockChatMock(t, bedrockChatFixture(t, "response-output-tool.json"), events)
+			mock := bedrockChatMock(t, string(bedrockFixture(t, "response-output-tool.json")), events)
 			butter := bedrockChatServer(t, mock)
 			status, raw := post(t, butter.URL+"/v1/chat/completions", req, nil)
 			if status != http.StatusOK {
@@ -118,8 +118,8 @@ func TestBedrockStructured_NovaWithClientTool(t *testing.T) {
 			name, req = "stream", `{"model":"nova-west","stream":true,`+tools+`,`+bedrockStructuredFormat+`,"messages":[{"role":"user","content":"Weather?"}]}`
 		}
 		t.Run(name, func(t *testing.T) {
-			mock := bedrockChatMock(t, bedrockChatFixture(t, "response-output-tool-client-tool.json"),
-				bedrockChatEvents(t, bedrockChatFixture(t, "stream-output-tool-client-tool.json")))
+			mock := bedrockChatMock(t, string(bedrockFixture(t, "response-output-tool-client-tool.json")),
+				bedrockChatEvents(t, bedrockFixture(t, "stream-output-tool-client-tool.json")))
 			butter := bedrockChatServer(t, mock)
 			status, raw := post(t, butter.URL+"/v1/chat/completions", req, nil)
 			if status != http.StatusOK {

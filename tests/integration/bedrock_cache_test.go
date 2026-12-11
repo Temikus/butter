@@ -17,7 +17,7 @@ import (
 
 func bedrockCacheServer(t *testing.T, models map[string]bedrock.ModelConfig) (*httptest.Server, *bedrocktest.Server) {
 	t.Helper()
-	mock := bedrockChatMock(t, bedrockChatFixture(t, "response-text.json"), nil)
+	mock := bedrockChatMock(t, string(bedrockFixture(t, "response-text.json")), nil)
 	butter := newServerCfg().
 		withBedrock(bedrock.Config{AWS: mock.AWSConfig("us-east-1"), Region: "us-east-1", Models: models}).
 		withDefault("bedrock").
