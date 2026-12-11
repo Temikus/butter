@@ -18,6 +18,7 @@ import (
 // newConverseStream wraps a ConverseStream result of alias m as OpenAI
 // chunks. includeUsage adds the final usage chunk. ctx is the request's
 // context. The returned stream owns out's event stream and closes it.
+// It fails only when out has no event stream, so there is nothing to close.
 func newConverseStream(ctx context.Context, out *bedrockruntime.ConverseStreamOutput, m *model, includeUsage bool) (provider.Stream, error) {
 	es := out.GetStream()
 	if es == nil {

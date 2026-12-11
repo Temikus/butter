@@ -50,12 +50,7 @@ func (p *Provider) ChatCompletionStream(ctx context.Context, req *provider.ChatR
 	if err != nil {
 		return nil, err
 	}
-	s, err := newConverseStream(ctx, out, m, cr.IncludeUsage)
-	if err != nil {
-		_ = out.GetStream().Close()
-		return nil, err
-	}
-	return s, nil
+	return newConverseStream(ctx, out, m, cr.IncludeUsage)
 }
 
 func converse(ctx context.Context, m *model, cr *converseRequest) (*bedrockruntime.ConverseOutput, error) {

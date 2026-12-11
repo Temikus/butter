@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime"
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime/types"
 
 	"github.com/temikus/butter/internal/provider"
@@ -68,6 +70,14 @@ func openStream(t testing.TB, ctx context.Context, includeUsage bool, events ...
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	return st
+}
+
+func TestNewConverseStreamNoEventStream(t *testing.T) {
+	st, err := newConverseStream(context.Background(), &bedrockruntime.ConverseStreamOutput{}, testModel(t, claudeID), false)
+	var pe *provider.ProviderError
+	if st != nil || !errors.As(err, &pe) || pe.StatusCode != http.StatusBadGateway {
+		t.Fatalf("newConverseStream = %v, %v; want nil, 502", st, err)
+	}
 }
 
 // readStream calls Next until it fails and returns the chunks and the
