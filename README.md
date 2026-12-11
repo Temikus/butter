@@ -28,7 +28,7 @@ Your App ──▶ Butter ──▶ OpenAI / Anthropic / Bedrock / Gemini / Groq
 - OpenAI-compatible API — `/v1/chat/completions` (streaming & non-streaming), `/v1/embeddings`, `/v1/models`
 - Anthropic Messages API — `POST /v1/messages` (streaming & non-streaming), with failover across Anthropic-native providers
 - **12 providers**: OpenAI, Anthropic, AWS Bedrock, Azure OpenAI, Gemini, Google Cloud Vertex AI, OpenRouter, Groq, Mistral, Together.ai, Fireworks, Perplexity — shared `openaicompat` base for OpenAI-compatible APIs; `AnthropicNativeHandler` interface for Anthropic-format providers (Anthropic, Bedrock, Vertex AI)
-- Anthropic & Gemini format translation (OpenAI requests automatically converted to/from native formats)
+- Anthropic, Gemini & Bedrock Converse format translation (OpenAI requests automatically converted to/from native formats)
 - Multi-provider routing with model-specific provider lists and priority/round-robin strategies
 - Weighted random key selection with per-key model allowlists
 - Multi-provider failover with configurable retry-on status codes and exponential backoff
@@ -42,7 +42,7 @@ Your App ──▶ Butter ──▶ OpenAI / Anthropic / Bedrock / Gemini / Groq
 - Built-in distributed tracing plugin (OTel SDK, OTLP HTTP export)
 - Response caching (in-memory LRU or Redis backend; SHA256 cache key; temperature=0 non-streaming only)
 - Config hot-reload (mtime polling, atomic engine swap — no restart required)
-- **Application keys** for usage tracking and attribution — vend `btr_` tokens, track per-key request/token counts, optional enforcement via `require_key`, key lifecycle (revoke/rotate/expiry), per-key rate limiting, per-key Prometheus metrics, streaming token extraction (Anthropic), structured audit log, and per-key scopes (model/provider restrictions with 403 enforcement)
+- **Application keys** for usage tracking and attribution — vend `btr_` tokens, track per-key request/token counts, optional enforcement via `require_key`, key lifecycle (revoke/rotate/expiry), per-key rate limiting, per-key Prometheus metrics, token counts on chat, streaming chat (OpenAI and Anthropic formats) and `/v1/embeddings`, structured audit log, and per-key scopes (model/provider restrictions with 403 enforcement)
 - Per-provider `credential_mode` — `stored` (default, inject managed keys) or `passthrough` (forward client's own auth headers unchanged)
 - Request body size cap (`server.max_request_bytes`, default 32 MiB) — bounds inbound bodies against memory-exhaustion DoS; over-cap requests get `413` (set negative to disable)
 - Raw HTTP passthrough for provider-native endpoints (`/native/{provider}/*`)
@@ -238,6 +238,288 @@ const completion = await client.chat.completions.create({
 console.log(completion.choices[0].message.content);
 ```
 
+## AWS Bedrock
+
+The `bedrock` provider serves Claude and Amazon Nova chat, Cohere and Titan embeddings, and the Anthropic Messages API. Butter takes one Bedrock entry, and it must be named `bedrock`, so provider-level settings such as `timeout` and `max_attempts` apply to every alias. Credentials come from the AWS SDK's default chain (environment, shared config, instance role), or from the profile named in `aws_profile`.
+
+| Butter endpoint | Bedrock API |
+|---|---|
+| `POST /v1/chat/completions` (Claude, Nova; streaming and not) | `Converse`, `ConverseStream` |
+| `POST /v1/embeddings` (Cohere Embed v3 and v4, Titan Text Embeddings v2) | `InvokeModel` |
+| `POST /v1/messages` (Claude; streaming and not) | `InvokeModel`, `InvokeModelWithResponseStream` |
+
+`/native/bedrock/*` is not supported.
+
+```yaml
+providers:
+  bedrock:
+    region: us-east-1                   # default region for the aliases
+    # aws_profile: my-profile           # else the AWS SDK's default credential chain
+    max_attempts: 1                     # AWS SDK attempts per call; leave retries to butter's failover
+    models:                             # client-facing alias: Bedrock model
+      claude-sonnet:
+        id: us.anthropic.claude-sonnet-5-5                # a system inference profile ID
+      claude-haiku:
+        id: us.anthropic.claude-haiku-4-5-20251001-v1:0
+        cache_control_injection_points:
+          - {location: message, role: system}
+      nova-lite:
+        id: us.amazon.nova-2-lite-v1:0
+        region: us-west-2
+      embed-cohere:
+        id: cohere.embed-v4:0           # names the family; the profile below is what is called
+        inference_profile: arn:aws:bedrock:us-west-2:<account-id>:application-inference-profile/<profile-id>
+        region: us-west-2               # must match the ARN's region
+      embed-titan:
+        id: amazon.titan-embed-text-v2:0
+        drop_params: [encoding_format]  # always return float arrays
+
+routing:
+  models:
+    claude-sonnet: {providers: [bedrock]}
+    claude-haiku: {providers: [bedrock]}
+    nova-lite: {providers: [bedrock]}
+    embed-cohere: {providers: [bedrock]}
+    embed-titan: {providers: [bedrock]}
+```
+
+| Field | Where | Meaning |
+|---|---|---|
+| `region` | provider, alias | AWS region. An alias without one uses the provider's, then the AWS config's (`AWS_REGION` or the profile). An alias with no region from any of these fails startup. |
+| `aws_profile` | provider | AWS shared config profile. |
+| `models` | provider | Aliases. See [Bedrock aliases and regions](#bedrock-aliases-and-regions). |
+| `id` | alias | Required. A foundation model ID or a system inference profile ID. It also sets the model family: Claude, Nova, Cohere Embed v3, Cohere Embed v4, Titan Text Embeddings v2, or other. |
+| `inference_profile` | alias | An inference profile ID or ARN. When set, Butter sends it in place of `id`, and still reads the family from `id`. |
+| `drop_params` | provider, alias | Top-level request fields removed before translation, as if the client never sent them. See [Bedrock chat requests](#bedrock-chat-requests) and [Bedrock embeddings](#bedrock-embeddings). |
+| `allow_unlisted_models` | provider | Serve chat and embeddings model names not under `models`: the name is sent as the model ID, in the provider region, with provider-level settings. Off by default. |
+| `structured_output` | alias | `native` or `tool`. See [Bedrock structured output](#bedrock-structured-output). |
+| `forced_tool_choice` | alias | `native` (default) or `auto`. With `auto`, a `tool_choice` of `required` or a named function is sent as Converse `auto`, for models that reject a forced tool; the model may then skip the tool. Butter logs one line per such alias at startup. |
+| `cache_control_mode` | provider, alias | `soft` (default) or `strict`. See [Bedrock prompt caching](#bedrock-prompt-caching). |
+| `cache_control_injection_points` | alias | Cache markers Butter adds to each chat request. |
+| `request_injection_points` | alias | `true` lets a request send its own `cache_control_injection_points`. Off by default. |
+| `thinking_budgets` | provider | `budget_tokens` per `reasoning_effort` level for Claude older than 4.6. See [Bedrock reasoning](#bedrock-reasoning). |
+| `timeout` | provider | Idle timeout for Bedrock calls, in place of `server.write_timeout`. See [Bedrock errors, timeouts and retries](#bedrock-errors-timeouts-and-retries). |
+| `max_attempts` | provider | AWS SDK attempts per call. The SDK default is 3. |
+| `model_map` | provider | Anthropic model name to Bedrock model ID, for `/v1/messages` only. |
+
+An alias value replaces the provider value; lists are not merged, and an empty list on an alias clears the provider's list. On a bedrock entry, `safety_settings`, `safety_settings_mode`, `project`, `credentials_env` and `credentials_file` fail startup. On any other entry, `cache_control_mode`, `timeout`, `max_attempts` and `thinking_budgets` fail startup, and a vertex alias rejects the Bedrock-only alias keys.
+
+### Bedrock aliases and regions
+
+Clients send the alias as `model`. Route it to `bedrock` under `routing.models`, as for Vertex. Chat and embeddings serve only listed aliases: any other model name gets a 404 with no upstream call, unless `allow_unlisted_models` is on.
+
+- Butter builds one Bedrock client per region at startup, and the aliases in that region share it.
+- An inference profile ARN names its region. If it differs from the alias's region, startup fails with an error naming the alias.
+- An application inference profile ARN says nothing about the model, so `id` must name the model behind it. `id` picks the chat or embeddings format, the reasoning mapping and the structured output default.
+- Regions in config must be lowercase letters, digits and single hyphens, such as `us-gov-west-1`.
+- A change under `models:` needs a restart. Hot reload does not rebuild providers ([#177](https://github.com/Temikus/butter/issues/177)).
+
+`/v1/messages` resolves a model name in this order: a `models:` alias (its ID or profile, in its region), then `model_map`, then the convention `anthropic.<name>-v1:0`, in the provider region. `allow_unlisted_models` does not apply to this path. The last two send a bare foundation model ID, which Bedrock rejects for models that are served only through an inference profile, such as Claude Haiku 4.5 and Claude Sonnet 5.5. Use an alias for those. The alias's other settings (`drop_params`, cache and structured output keys) do not apply to `/v1/messages`.
+
+### Moving from old Bedrock key names
+
+These old key names still work on an alias. Each use logs one warning at startup, for example `provider "bedrock" model "nova-lite": "aws_region_name" is deprecated, use "region"`. A config that names the model as `model: bedrock/<id>` sets `id: <id>` instead; Butter does not read `model`.
+
+| Old | New |
+|---|---|
+| `model_id` | `inference_profile` |
+| `aws_region_name` | `region` |
+| `additional_drop_params` | `drop_params` |
+
+An alias that sets both keys of one pair fails startup, even when the values are equal. The old names fail startup at provider level, and on a vertex entry.
+
+### Bedrock chat requests
+
+| Class | Parameters | Behaviour |
+|---|---|---|
+| Translated | `messages`, `max_tokens`, `max_completion_tokens` (wins over `max_tokens`), `temperature`, `top_p`, `stop`, `tools`, `tool_choice`, `stream`, `stream_options`, `response_format`, `reasoning_effort`, `thinking`, and the message fields `cache_control` and `thinking_blocks` | Sent to Converse. `cache_control_injection_points` is translated too when the alias sets `request_injection_points`. |
+| Ignored | `model`, `provider`, `user`, `metadata`, `store`, `n: 1`, `logprobs: false`, `parallel_tool_calls: true`, `frequency_penalty: 0`, `presence_penalty: 0`, and any parameter whose value is `null` | Accepted; nothing is sent. |
+| Rejected | `n` above 1, `logprobs: true`, `seed`, other values of `parallel_tool_calls` and the penalties, and any other parameter | 400 that names the parameter, unless the alias lists it in `drop_params`. |
+
+A parameter in `drop_params` is removed before anything else reads it, `response_format`, `reasoning_effort` and `thinking` included. `cache_control` in `drop_params` removes every cache marker the client sent.
+
+- `system` and `developer` messages become the Converse `system` field. Consecutive turns with the same role are merged, because Converse needs alternating roles.
+- Content parts are `text` and `image_url`. An image must be a base64 data URI (`png`, `jpeg`, `gif` or `webp`); a remote image URL is a 400.
+- `tool_choice`: `auto`, `required` and a named function become Converse `auto`, `any` and `tool`. `none` sends no tool choice.
+- `tool` messages become tool results in the next user turn. Bedrock rejects tool history without a tool list, so a request with tool calls in its history always sends one: the client's `tools`, or, when there are none, one entry per tool name in the history with the schema `{"type": "object"}`.
+- Tool schemas and tool-call arguments go to Bedrock as the client sent them, in key order. Butter checks that they are JSON. A schema that is not valid UTF-8 is a 400 that names the field. Duplicate keys and lone `\u` surrogates pass through, and Bedrock decides. Empty arguments are sent as `{}`.
+- The response's `model` is the alias. `finish_reason` is `stop`, `length`, `tool_calls` or `content_filter` (Bedrock guardrails included).
+- Tool-call `arguments`, in the body and in the stream, are Bedrock's bytes as sent: key order and large integers are kept, but the spacing can differ between body and stream. A call with no input has `arguments: "{}"`.
+
+### Bedrock structured output
+
+`response_format: {"type": "json_schema", ...}` takes one of two paths, set by the alias's `structured_output`:
+
+| Path | Default for | Request |
+|---|---|---|
+| `native` | Claude 4.5 and later, and every other family | Converse `outputConfig.textFormat` with the schema, `name` and `description`. `strict` is ignored: Bedrock always holds the model to the schema. |
+| `tool` | Claude older than 4.5, and Nova | A forced tool named `butter_structured_output`, with the schema and `description`. No `outputConfig` is sent. |
+
+Butter reads the Claude version from `id` (never from `inference_profile`). An `id` it cannot read counts as older.
+
+```json
+"response_format": {
+  "type": "json_schema",
+  "json_schema": {"name": "city", "schema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}}
+}
+```
+
+Native path: Bedrock rejects an object schema that does not set `additionalProperties`, so Butter adds `"additionalProperties": false` to each object node that lacks it. It walks `properties`, `items` (one schema), `$defs`, `definitions`, `anyOf`, `allOf` and `oneOf`, and keeps the schema's key order. A schema that is not a JSON object is a 400.
+
+Tool path:
+
+- The schema's top level must be `"type": "object"`, because a tool input is an object. Otherwise the request is a 400.
+- With no client tools (or `tool_choice: none`), the output tool is forced. With client tools, Converse gets `any`, so the model calls a client tool or the output tool. A named function from the client is kept.
+- The output tool's input becomes `message.content`, as JSON text. It is not in `tool_calls`. `finish_reason` is `stop` when only the output tool was called, and `tool_calls` when a client tool was called.
+- With client tools in the request, the model picks: the reply holds either the JSON or the client tool call, not both. In our live test Nova 2 Lite called the client tool and Nova Micro the output tool.
+- Text the model writes before the output tool is dropped from the body. In a stream it has already been sent as content, and Butter cannot take it back. The output tool's input then streams as `delta.content`, as it arrives.
+- The JSON is not checked against the schema. The model follows the tool schema as well as it can.
+- `butter_structured_output` is reserved: a client tool with that name is a 400.
+- `forced_tool_choice: auto` on an alias on the tool path fails startup, because the fallback needs a forced tool.
+- If a Claude model before 4.5 does support native structured output, set `structured_output: native` on its alias. On a model without native support, the native path gets Bedrock's 400; on Nova it is `This model doesn't support the outputConfig field.`
+
+`{"type": "json_object"}` and `{"type": "text"}` send nothing. Converse has no schema-free JSON mode, so the model returns JSON only when the prompt asks for it, possibly inside a code fence.
+
+### Bedrock reasoning
+
+| Client field | Claude 4.6 and later | Claude older than 4.6 | Nova | Other family |
+|---|---|---|---|---|
+| `reasoning_effort: low`, `medium`, `high` | `thinking: {type: adaptive, display: summarized}` and `outputConfig.effort` set to the value | `thinking: {type: enabled, budget_tokens: <budget>}` | `reasoningConfig: {type: enabled, maxReasoningEffort: <value>}` | 400 unless dropped |
+| `reasoning_effort: xhigh`, `max` | same, effort as sent | same, with that level's budget | 400 | 400 unless dropped |
+| `reasoning_effort: minimal` | same, effort `low` | same, with the `minimal` budget | effort `low` | 400 unless dropped |
+| `reasoning_effort: none` | `thinking: {type: disabled}` | nothing (thinking is off by default) | `reasoningConfig: {type: disabled}` | 400 unless dropped |
+| `thinking: {...}` | sent as `thinking`; `type: enabled` becomes `adaptive` (budget dropped, `display: summarized` unless set) | sent as is | 400 unless dropped | 400 unless dropped |
+
+Budgets for Claude older than 4.6, which `thinking_budgets` overrides per level (each value must be 1024 or more):
+
+| Level | `minimal` | `low` | `medium` | `high` | `xhigh` | `max` |
+|---|---|---|---|---|---|---|
+| `budget_tokens` | 1024 | 1024 | 2048 | 4096 | 8192 | 16384 |
+
+```yaml
+providers:
+  bedrock:
+    thinking_budgets: {low: 2048, high: 8192}
+```
+
+- On Claude older than 4.6, max tokens must be above the budget. With no `max_tokens` or `max_completion_tokens`, Butter sends the budget plus 4096. A client value at or below the budget lowers the budget to that value minus 1. If that is under 1024, the request is a 400 that names both values.
+- A client `thinking` object with `reasoning_effort` sends the client's object. Claude 4.6 and later also get the effort; older Claude does not. `thinking` with `reasoning_effort: none` is a 400.
+- Butter does not check model-specific limits, such as a model that cannot turn thinking off or Nova's limits at high effort. Bedrock's error passes through.
+
+Responses:
+
+- `choices[0].message.reasoning_content` holds all reasoning text. `choices[0].message.thinking_blocks` holds `{"type": "thinking", "thinking": "...", "signature": "..."}` and `{"type": "redacted_thinking", "data": "<base64>"}` entries, in order. Both are absent when the model returned no reasoning.
+- In a stream, each reasoning fragment is one chunk with `delta.reasoning_content` and `delta.thinking_blocks: [{"type": "thinking", "index": N, "thinking": "..."}]`, where `N` counts reasoning blocks from 0. A signature comes as `reasoning_content: ""` plus a block with `"thinking": ""` and `signature`. Redacted reasoning comes as a `redacted_thinking` block with `data`.
+- To send reasoning back in a tool loop, put the `thinking_blocks` on the assistant message. Butter sends them unchanged at the start of that turn. `reasoning_content` on a request message is ignored, because it has no signature.
+- `completion_tokens` includes reasoning tokens. Converse does not report them apart.
+
+### Bedrock prompt caching
+
+`cache_control: {"type": "ephemeral", "ttl": "5m"}` (`ttl` optional: `5m` or `1h`) is accepted on a content part (text or image), on a message whose `content` is a string, and on an entry of `tools`. Each marker becomes a Converse cache point right after the marked block or tool. Another `type` or `ttl` is a 400.
+
+```json
+{"role": "system", "content": [{"type": "text", "text": "<long instructions>", "cache_control": {"type": "ephemeral"}}]}
+```
+
+What each family can cache, and what `cache_control_mode` does with the rest:
+
+| Family | `system` | `messages` | `tools` | `ttl` |
+|---|---|---|---|---|
+| Claude | yes | yes | yes | yes |
+| Nova | yes | yes | no | no |
+| other | no | no | no | no |
+
+- `soft` (default) drops a marker the family cannot take, and sends no cache point for it. It drops a `ttl` the family cannot take and keeps the cache point.
+- `strict` answers 400 with no Bedrock call, and names the marker, for example `tools[0].cache_control` or `messages[0].content[0].cache_control.ttl`.
+- Butter decides by family, not by model. A Claude model that cannot cache returns Bedrock's error; list `cache_control` in that alias's `drop_params`.
+- Butter does not check Bedrock's limits, such as checkpoints per request or minimum tokens. Bedrock's error passes through.
+
+Injection points add markers for the client, so a client that sends no `cache_control` still gets cache hits:
+
+```yaml
+providers:
+  bedrock:
+    models:
+      claude-haiku:
+        id: us.anthropic.claude-haiku-4-5-20251001-v1:0
+        cache_control_injection_points:
+          - location: message
+            role: system                # every system message
+          - location: message
+            index: -1                   # the last message; negative counts from the end
+            control: {type: ephemeral, ttl: 1h}
+          - location: tool_config       # the last tool
+```
+
+- Butter applies the points in config order, after `drop_params` and before translation. An injected marker then acts like a client marker in the same place.
+- `index` counts the client's `messages` array, system messages included. It wins over `role`. An index outside the array skips the point.
+- On a message with string content the marker goes on the message; with array content, on its last image or non-empty text part. A message with neither (an assistant turn with only tool calls) is skipped.
+- A message the client already marked, on itself or on a part, is skipped, so the client's marker and `ttl` win. The same holds for `tool_config` when any tool has a marker.
+- A request holds at most 4 markers, the client's included. Earlier points win. Butter never removes a client marker.
+- `control` defaults to `{type: ephemeral}`.
+- A point the family cannot take, or its `ttl`, is dropped in `soft` mode, with one warning at startup. In `strict` mode it fails startup.
+- An unknown `location`, a `message` point with neither `role` nor `index`, a `role` other than `system`, `developer`, `user`, `assistant` or `tool`, a non-integer `index`, or a bad `control` fails startup.
+- With `request_injection_points: true`, a request may send `cache_control_injection_points` in the same shape. It replaces the alias's points for that request, and the startup checks run on it under the alias's `cache_control_mode`: a 400 in `strict` mode, dropped in `soft` mode. When the key is off, the field is a 400 (`parameter "cache_control_injection_points" is not supported`) unless `drop_params` lists it. Client markers and the alias's points work together either way.
+- Injection points do not apply to `/v1/messages`, embeddings, or unlisted models. Unlisted models use the provider's `cache_control_mode`.
+
+### Bedrock usage
+
+In the response body and the stream's usage chunk:
+
+- `prompt_tokens` is Bedrock's `inputTokens` plus cache read and cache write tokens. Bedrock's `inputTokens` leaves cached tokens out, so Butter adds them back.
+- `prompt_tokens_details.cached_tokens` and `cache_read_input_tokens` are the cache read tokens. `cache_creation_input_tokens` is the cache write tokens. Each is present when Bedrock reports it: Claude replies always carry them (0 when unused), Nova replies do not.
+- `total_tokens` is `prompt_tokens + completion_tokens`.
+
+App-key usage records `prompt_tokens` and `completion_tokens` for chat, streaming chat and embeddings. A streaming client needs no `stream_options` for this: when the request carries an app key, Butter turns the usage chunk on itself.
+
+### Bedrock errors, timeouts and retries
+
+- AWS errors keep Bedrock's HTTP status and message, so `retry_on` and failover work as for other providers. The message keeps the AWS SDK's prefix, such as `operation error Bedrock Runtime: Converse, https response error StatusCode: 400, RequestID: ...`.
+- A call that fails after Bedrock's 200 reply gives a 504 on a timeout and a 502 on a bad reply, so `retry_on: [502, 504]` covers them.
+- A Bedrock error in the middle of a stream ends the stream without `[DONE]`. Chunks already sent stay sent, and there is no failover.
+- Bedrock calls use Butter's shared HTTP client (HTTP/1.1, one connection per concurrent call, up to 1024 idle connections per host). `server.write_timeout` is its idle timeout: it bounds connect, TLS and the wait for each read from Bedrock, not the length of a stream. The provider's `timeout` replaces it for Bedrock.
+- The AWS SDK makes up to `max_attempts` attempts per call (default 3), and each attempt can wait out the timeout, plus the SDK's backoff between attempts. In our live test, `timeout: 50ms` with `max_attempts: 2` gave the 504 after about 1.9 s. Butter's failover then repeats the whole call for each `retry_on` retry, so the counts multiply: `max_attempts: 3` with 2 attempts in Butter can make 6 calls. Set `max_attempts: 1` to leave retries to Butter.
+- AWS SDK log lines go to Butter's log with `provider=<name>` and `source=aws-sdk`: SDK warnings at WARN, the rest at DEBUG.
+
+### Bedrock embeddings
+
+| Family | Calls | Inputs per request | `dimensions` | Usage |
+|---|---|---|---|---|
+| Cohere Embed v3 (`cohere.embed-english-v3`, `cohere.embed-multilingual-v3`) | one | up to 96 | 400, unless dropped | `X-Amzn-Bedrock-Input-Token-Count` header |
+| Cohere Embed v4 (`cohere.embed-v4:0`) | one | up to 96 | sent as `output_dimension` | the same header |
+| Titan Text Embeddings v2 (`amazon.titan-embed-text-v2:0`) | one per input, 8 at a time | up to 2048 | sent as `dimensions` | `inputTextTokenCount`, summed |
+
+- `input` is a string or an array of strings. Token arrays and an empty input are a 400.
+- Cohere's `input_type` is the client's `input_type`, else `search_document`.
+- `encoding_format: base64` returns base64 of little-endian float32, as OpenAI does. Other request fields are ignored.
+- `drop_params` takes `encoding_format`, `dimensions` and `input_type`. A dropped `encoding_format` returns float arrays.
+- One Titan request can make up to 2048 calls to Bedrock. Rate limits count Butter requests, not those calls. The first failed call cancels the rest and fails the request with its status, and a failover retry runs the whole fan-out again.
+- A Claude or Nova alias on `/v1/embeddings` is a 400. So is an alias whose `id` names no known embeddings family; set `id` to the foundation model ID.
+- The response's `model` is the alias.
+
+### Bedrock limits
+
+Bedrock's own errors pass through as they are. These are the ones we have seen, and other limits to know:
+
+- Claude Sonnet 5.5 rejects `tool_choice` `required` and a named function: `type "tool" and "any" are not supported for this model`. Set `forced_tool_choice: auto` on its alias to send them as `auto`. Claude Haiku 4.5 and Nova accept both.
+- Claude Sonnet 5.5 accepted a tool-call follow-up with and without the `thinking_blocks` sent back.
+- Claude Sonnet 5.5's adaptive thinking often returns no reasoning for a simple prompt, even at `high`.
+- Nova 2 Lite returns its reasoning as the text `[REDACTED].`, with no signature.
+- Nova rejects a cache point after a tool, and any cache `ttl`. That is why the family table lists neither.
+- Images must be base64. Documents, video, citations, guardrail config and Cohere image embeddings are not supported.
+
+### If you are moving from another proxy
+
+Butter's request and response fields follow the conventions other OpenAI-compatible proxies use for Bedrock (`reasoning_content`, `thinking_blocks`, `cache_control`, `cache_control_injection_points`). These differences remain:
+
+- Butter picks the structured output path from the family, the Claude version and `structured_output`, not from a per-model table. It does not retry on the tool path when Bedrock rejects the native form. Its output tool is `butter_structured_output`, and it always streams.
+- Butter decides cache support per family, so a model that cannot cache inside a family that can gets Bedrock's error unless its alias drops `cache_control`. An unknown `ttl` is a 400 in both modes.
+- Injection points: `index` must be an integer, client markers over the cap of 4 are not trimmed, and there is no global default `ttl`. A request may send its own points only when `request_injection_points` is on.
+- `reasoning_effort: xhigh` and `max` are sent to older Claude with those levels' budgets, and Bedrock answers.
+- A client `thinking` object is not adjusted on Claude older than 4.6: Butter does not raise a budget below 1024, does not set max tokens, and does not turn `adaptive` into a budget.
+- Butter does not drop `thinking` when a tool loop leaves out `thinking_blocks`. Bedrock decides.
+- Usage has no `reasoning_tokens` and no `prompt_tokens_details.cache_creation_tokens`, and `total_tokens` is `prompt_tokens + completion_tokens`. Redacted reasoning `data` is base64 of Bedrock's bytes; it round-trips through Butter.
+
 ## Google Cloud Vertex AI
 
 A provider entry with `type: vertex` is one Google Cloud project and one service account. The name is free: routes, app-key scopes, metrics and `/native/{provider}/*` use it. Several entries may share a project.
@@ -307,7 +589,7 @@ An alias value replaces the provider value; lists are not merged, and an empty l
 
 ### Aliases and cost isolation
 
-Clients send the alias as `model`. Each provider in the alias's route maps it to its own upstream model and region, so failover moves the call to the next project. A route can also list a non-Vertex provider that accepts the alias name, such as Bedrock with a `model_map` entry for it.
+Clients send the alias as `model`. Each provider in the alias's route maps it to its own upstream model and region, so failover moves the call to the next project. A route can also list a non-Vertex provider that accepts the alias name, such as Bedrock with an alias of the same name under its `models`.
 
 A vertex provider serves only its listed aliases. Unless `allow_unlisted_models` is on, any other model name gets a 404 with no upstream call, also when the client names the provider in the request's `provider` field.
 
@@ -410,7 +692,7 @@ butter/
 │       ├── openai/              OpenAI provider
 │       ├── anthropic/           Anthropic provider (format translation)
 │       ├── azureopenai/         Azure OpenAI provider (api-key auth, deployment URLs)
-│       ├── bedrock/             AWS Bedrock provider (SigV4, AnthropicNativeHandler)
+│       ├── bedrock/             AWS Bedrock provider (SigV4, Converse, embeddings, AnthropicNativeHandler)
 │       ├── gemini/              Google Gemini provider (format translation)
 │       ├── vertex/              Google Cloud Vertex AI provider (OAuth service account, aliases)
 │       ├── openrouter/          OpenRouter provider
