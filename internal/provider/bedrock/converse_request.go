@@ -133,9 +133,9 @@ type oaThinking struct {
 type oaTool struct {
 	Type     string `json:"type"`
 	Function struct {
-		Name        string `json:"name"`
-		Description string `json:"description"`
-		Parameters  any    `json:"parameters"`
+		Name        string          `json:"name"`
+		Description string          `json:"description"`
+		Parameters  json.RawMessage `json:"parameters"`
 	} `json:"function"`
 	CacheControl *oaCacheControl `json:"cache_control"`
 }
@@ -279,11 +279,12 @@ func decodeOther(key string, dec *json.Decoder) error {
 }
 
 func decodeError(key string, err error) error {
+	if err == nil {
+		return nil
+	}
 	var syntax *json.SyntaxError
 	var pe *provider.ProviderError
 	switch {
-	case err == nil:
-		return nil
 	case errors.As(err, &pe):
 		return pe
 	case errors.As(err, &syntax), errors.Is(err, io.ErrUnexpectedEOF):
@@ -509,14 +510,23 @@ func (b *requestBuilder) assistantBlocks(msg *oaMessage) ([]types.ContentBlock, 
 
 func toolArguments(args string) (document.Interface, error) {
 	if strings.TrimSpace(args) == "" {
-		return document.NewLazyDocument(map[string]any{}), nil
+		return requestRawDocument{raw: []byte("{}")}, nil
 	}
-	var v any
-	if err := decodeNumbers([]byte(args), &v); err != nil {
-		return nil, badRequest(fmt.Sprintf("tool call arguments are not valid JSON: %v", err))
+	if !json.Valid([]byte(args)) {
+		return nil, badRequest("tool call arguments are not valid JSON")
 	}
-	return document.NewLazyDocument(toDocument(v)), nil
+	return requestRawDocument{raw: []byte(args)}, nil
 }
+
+// requestRawDocument is a document whose JSON is already known; the SDK's JSON
+// serializer writes MarshalSmithyDocument's bytes as they are.
+type requestRawDocument struct {
+	document.Interface // promotes the unexported marker; never called
+	raw                []byte
+}
+
+func (d requestRawDocument) MarshalSmithyDocument() ([]byte, error) { return d.raw, nil }
+func (d requestRawDocument) UnmarshalSmithyDocument(v any) error    { return decodeNumbers(d.raw, v) }
 
 // toolResult turns a tool message into a toolResult block for the next
 // user turn. A cache marker anywhere in it goes after the block.
@@ -653,14 +663,14 @@ func (b *requestBuilder) toolConfig(cr *converseRequest, tools []oaTool, choiceR
 		if t.Type != "function" {
 			return badRequest(fmt.Sprintf("tool type %q is not supported", t.Type))
 		}
-		schema := t.Function.Parameters
-		if schema == nil {
-			schema = map[string]any{"type": "object", "properties": map[string]any{}}
+		schema := []byte(t.Function.Parameters)
+		if len(schema) == 0 || bytes.Equal(schema, jsonNull) {
+			schema = []byte(`{"type":"object","properties":{}}`)
 		}
 		tc.Tools = append(tc.Tools, &types.ToolMemberToolSpec{Value: types.ToolSpecification{
 			Name:        aws.String(t.Function.Name),
 			Description: optional(t.Function.Description),
-			InputSchema: &types.ToolInputSchemaMemberJson{Value: document.NewLazyDocument(toDocument(schema))},
+			InputSchema: &types.ToolInputSchemaMemberJson{Value: requestRawDocument{raw: schema}},
 		}})
 		cp, err := b.cachePoint(t.CacheControl)
 		if err != nil {

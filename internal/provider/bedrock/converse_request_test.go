@@ -334,6 +334,44 @@ func TestToolChoice(t *testing.T) {
 
 func ptr[T any](v T) *T { return &v }
 
+// TestToolDocumentsVerbatim: tool schemas and call arguments reach the
+// wire as the client sent them, key order included.
+func TestToolDocumentsVerbatim(t *testing.T) {
+	const schema = `{"type":"object","required":["z"],"properties":{"z":{"type":"string"},"a":{"type":"number"}}}`
+	const args = `{"z":"x","a":1.50}`
+	in := []byte(`{"messages":[{"role":"user","content":"q"},` +
+		`{"role":"assistant","tool_calls":[{"id":"c","type":"function","function":{"name":"f","arguments":` + strconvQuote(args) + `}}]},` +
+		`{"role":"tool","tool_call_id":"c","content":"r"}],` +
+		`"tools":[{"type":"function","function":{"name":"f","parameters":` + schema + `}}]}`)
+	s := bedrocktest.New(t, func(bedrocktest.Call) bedrocktest.Reply { return bedrocktest.JSON(converseOK) })
+	p := mockProvider(t, s, Config{Models: map[string]ModelConfig{"m": {ID: claudeID}}})
+	m, _ := p.resolveModel("m")
+	cr, err := buildConverseRequest(in, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := converse(context.Background(), m, cr); err != nil {
+		t.Fatal(err)
+	}
+	wire := s.Calls()[0].Body
+	for _, want := range []string{`"json":` + schema, `"input":` + args} {
+		if !bytes.Contains(wire, []byte(want)) {
+			t.Errorf("wire body lacks %s:\n%s", want, wire)
+		}
+	}
+}
+
+func strconvQuote(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
+
+func TestDecodeErrorNilAllocs(t *testing.T) {
+	if n := testing.AllocsPerRun(100, func() { _ = decodeError("k", nil) }); n != 0 {
+		t.Errorf("decodeError(nil) allocs = %v, want 0", n)
+	}
+}
+
 const oldClaudeID = "global.anthropic.claude-sonnet-4-5-20250929-v1:0"
 
 // TestReasoningEffort walks the reasoning table cell by cell: Claude 4.6
