@@ -3,6 +3,7 @@ package bedrock
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"slices"
 	"strings"
@@ -32,6 +33,9 @@ type Config struct {
 	// CacheControlMode is "soft" (default) or "strict": what to do with a
 	// cache marker the model family cannot take.
 	CacheControlMode string
+	// ThinkingBudgets overrides budget_tokens per reasoning_effort level
+	// for Claude older than 4.6. A level it does not set keeps the default.
+	ThinkingBudgets map[string]int
 	// Warn, when set, receives one startup warning per soft-mode injection
 	// point (or ttl) that NewFromConfig leaves out.
 	Warn func(alias, msg string)
@@ -52,6 +56,13 @@ type ModelConfig struct {
 	// native for every other family.
 	StructuredOutput            string
 	CacheControlInjectionPoints []InjectionPoint
+	// ForcedToolChoice is "native" (default) or "auto". With auto, a client
+	// tool_choice of required or a named function is sent as Converse
+	// auto, for models that reject any and tool.
+	ForcedToolChoice string
+	// RequestInjectionPoints lets a request body's
+	// cache_control_injection_points replace CacheControlInjectionPoints.
+	RequestInjectionPoints bool
 }
 
 // InjectionPoint is a cache marker butter adds to each chat request.
@@ -105,9 +116,13 @@ func (f family) embeddings() bool {
 }
 
 // defaultOutput is the structured output path when the alias sets none.
-// Nova has no native structured output.
-func (f family) defaultOutput() outputPath {
-	if f == familyNova {
+// Nova and Claude older than 4.5 have no native structured output; id is
+// read only for Claude.
+func (f family) defaultOutput(id string) outputPath {
+	switch {
+	case f == familyNova:
+		return outputTool
+	case f == familyClaude && !claudeAtLeast(id, 4, 5):
 		return outputTool
 	}
 	return outputNative
@@ -316,20 +331,73 @@ func isVendor(s string) bool {
 // takes a thinking budget. An ID it cannot read counts as older. The
 // caller checks the family.
 func adaptiveClaude(id string) bool {
+	return claudeAtLeast(id, 4, 6)
+}
+
+// claudeAtLeast reports whether a Claude-family id names Claude major.minor
+// or later. An ID it cannot read counts as older.
+func claudeAtLeast(id string, major, minor int) bool {
 	_, name, _ := strings.Cut(id, "anthropic.claude-")
 	tokens := strings.Split(name, "-")
 	if len(tokens) < 2 || tokens[0] == "" || isDigit(tokens[0][0]) {
 		return false // claude-3-7-sonnet-... or claude-instant-v1
 	}
-	major, ok := versionNumber(tokens[1])
+	got, ok := versionNumber(tokens[1])
 	if !ok {
 		return false
 	}
-	minor := 0
+	gotMinor := 0
 	if len(tokens) > 2 {
-		minor, _ = versionNumber(tokens[2])
+		gotMinor, _ = versionNumber(tokens[2])
 	}
-	return major > 4 || major == 4 && minor >= 6
+	return got > major || got == major && gotMinor >= minor
+}
+
+// thinkingBudgetLevels are the reasoning_effort values that map to a
+// thinking budget on Claude older than 4.6, in thinkingBudgets order.
+var thinkingBudgetLevels = [...]string{"minimal", "low", "medium", "high", "xhigh", "max"}
+
+// thinkingBudgets holds budget_tokens per thinkingBudgetLevels entry.
+type thinkingBudgets [len(thinkingBudgetLevels)]int32
+
+// defaultThinkingBudgets apply to a level thinking_budgets does not set.
+var defaultThinkingBudgets = thinkingBudgets{1024, 1024, 2048, 4096, 8192, 16384}
+
+// minThinkingBudget is the smallest budget_tokens Claude takes.
+const minThinkingBudget = 1024
+
+// budget returns the budget for effort, or 0 for a level with none.
+func (t *thinkingBudgets) budget(effort string) int32 {
+	if t == nil {
+		t = &defaultThinkingBudgets
+	}
+	for i, level := range thinkingBudgetLevels {
+		if level == effort {
+			return t[i]
+		}
+	}
+	return 0
+}
+
+// buildThinkingBudgets applies the provider's thinking_budgets over the
+// defaults.
+func buildThinkingBudgets(cfg map[string]int) (*thinkingBudgets, error) {
+	if cfg == nil {
+		return &defaultThinkingBudgets, nil
+	}
+	t := defaultThinkingBudgets
+	for _, level := range sortedKeys(cfg) {
+		i := slices.Index(thinkingBudgetLevels[:], level)
+		if i < 0 {
+			return nil, fmt.Errorf(`thinking_budgets: %q is not one of "minimal", "low", "medium", "high", "xhigh", "max"`, level)
+		}
+		v := cfg[level]
+		if v < minThinkingBudget || v > math.MaxInt32 {
+			return nil, fmt.Errorf("thinking_budgets: %s is %d; it must be %d or more", level, v, minThinkingBudget)
+		}
+		t[i] = int32(v)
+	}
+	return &t, nil
 }
 
 // versionNumber reads a one- or two-digit version token, with an optional
@@ -350,7 +418,7 @@ func isDigit(c byte) bool { return c >= '0' && c <= '9' }
 
 // model is a resolved alias. Listed models are built once in NewFromConfig
 // and shared; do not modify one.
-// Fields are ordered so the struct stays 96 bytes (TestModelSize).
+// Fields are ordered so the struct stays 104 bytes (TestModelSize).
 type model struct {
 	alias   string // client-facing name
 	modelID string // sent as modelId: InferenceProfile, else ID
@@ -360,13 +428,19 @@ type model struct {
 	// never write to it.
 	dropParams []string
 	// points is nil when the alias has none (always for unlisted names).
-	// A pointer, not a slice, keeps the struct at 96 bytes.
-	points    *[]injectionPoint
+	// A pointer, not a slice, keeps the struct small.
+	points *[]injectionPoint
+	// budgets is the provider's table, shared by all its aliases.
+	budgets   *thinkingBudgets
 	family    family
 	cacheMode cacheMode
 	output    outputPath
 	adaptive  bool // Claude 4.6 or later, read from ID (not the profile)
 	unlisted  bool // resolved under allow_unlisted_models
+	// forcedAuto sends a forced client tool_choice as auto.
+	forcedAuto bool
+	// requestPoints accepts cache_control_injection_points in the body.
+	requestPoints bool
 }
 
 // drops reports whether the alias lists param in drop_params.
@@ -389,7 +463,7 @@ func (p *Provider) resolveModel(name string) (*model, error) {
 	m := p.unlistedDefaults
 	m.alias, m.modelID, m.family, m.unlisted = name, name, detectFamily(name), true
 	m.adaptive = m.family == familyClaude && adaptiveClaude(name)
-	m.output = m.family.defaultOutput()
+	m.output = m.family.defaultOutput(name)
 	return &m, nil
 }
 
@@ -409,10 +483,15 @@ func (p *Provider) buildModels(cfg Config) error {
 	if err != nil {
 		return err
 	}
+	budgets, err := buildThinkingBudgets(cfg.ThinkingBudgets)
+	if err != nil {
+		return err
+	}
 	p.unlistedDefaults = model{
 		region:     p.defaultRegion,
 		client:     p.defaultClient,
 		dropParams: slices.Clone(cfg.DropParams),
+		budgets:    budgets,
 		cacheMode:  mode,
 	}
 	p.models = make(map[string]*model, len(cfg.Models))
@@ -482,7 +561,7 @@ func (m *model) setCacheAndOutput(mc ModelConfig, warn func(string)) error {
 	}
 	switch mc.StructuredOutput {
 	case "":
-		m.output = m.family.defaultOutput()
+		m.output = m.family.defaultOutput(mc.ID)
 	case "native":
 		m.output = outputNative
 	case "tool":
@@ -493,11 +572,41 @@ func (m *model) setCacheAndOutput(mc ModelConfig, warn func(string)) error {
 	default:
 		return fmt.Errorf(`structured_output %q is not one of "native", "tool"`, mc.StructuredOutput)
 	}
+	if err := m.setForcedAndRequestPoints(mc); err != nil {
+		return err
+	}
 	points, err := buildPoints(m.family, m.cacheMode, mc.CacheControlInjectionPoints, warn)
 	if err != nil {
 		return err
 	}
 	m.points = points
+	return nil
+}
+
+// setForcedAndRequestPoints sets forcedAuto and requestPoints. m.family and
+// m.output must be set.
+func (m *model) setForcedAndRequestPoints(mc ModelConfig) error {
+	if m.family.embeddings() {
+		switch {
+		case mc.ForcedToolChoice != "":
+			return fmt.Errorf("forced_tool_choice does not apply to the %v family", m.family)
+		case mc.RequestInjectionPoints:
+			return fmt.Errorf("request_injection_points does not apply to the %v family", m.family)
+		}
+	}
+	switch mc.ForcedToolChoice {
+	case "", "native":
+	case "auto":
+		// The structured output fallback needs a forced tool. Nova takes
+		// the fallback unless structured_output is "native".
+		if m.output == outputTool {
+			return errors.New(`forced_tool_choice "auto" cannot be used with structured_output "tool" (the default for Nova): the fallback needs a forced tool`)
+		}
+		m.forcedAuto = true
+	default:
+		return fmt.Errorf(`forced_tool_choice %q is not one of "native", "auto"`, mc.ForcedToolChoice)
+	}
+	m.requestPoints = mc.RequestInjectionPoints
 	return nil
 }
 

@@ -283,10 +283,69 @@ func TestMessagesTarget(t *testing.T) {
 	}
 }
 
-// model is copied per unlisted request; keep it in the 96-byte size class.
+// model is copied per unlisted request; keep it from growing unnoticed.
 func TestModelSize(t *testing.T) {
-	if got := unsafe.Sizeof(model{}); got != 96 {
-		t.Errorf("unsafe.Sizeof(model{}) = %d, want 96", got)
+	if got := unsafe.Sizeof(model{}); got != 104 {
+		t.Errorf("unsafe.Sizeof(model{}) = %d, want 104", got)
+	}
+}
+
+func TestDefaultOutputByClaudeVersion(t *testing.T) {
+	for id, want := range map[string]outputPath{
+		"anthropic.claude-3-7-sonnet-20250219-v1:0":                                            outputTool,
+		"anthropic.claude-sonnet-4-20250514-v1:0":                                              outputTool,
+		"us.anthropic.claude-opus-4-1-20250805-v1:0":                                           outputTool,
+		"global.anthropic.claude-sonnet-4-5-20250929-v1:0":                                     outputNative,
+		"arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-haiku-4-5-20251001-v1:0": outputNative,
+		"anthropic.claude-opus-4-6-v1":                                                         outputNative,
+		"anthropic.claude-sonnet-5:0":                                                          outputNative,
+		"us.anthropic.claude-sonnet-5-5":                                                       outputNative,
+		"anthropic.claude-instant-v1":                                                          outputTool,
+		"amazon.nova-2-lite-v1:0":                                                              outputTool,
+		"meta.llama3-70b-instruct-v1:0":                                                        outputNative,
+	} {
+		if got := detectFamily(id).defaultOutput(id); got != want {
+			t.Errorf("%s: defaultOutput = %v, want %v", id, got, want)
+		}
+	}
+	// The alias key still wins.
+	p, err := NewFromConfig(Config{Region: "us-east-1", Models: map[string]ModelConfig{
+		"old": {ID: "anthropic.claude-sonnet-4-20250514-v1:0", StructuredOutput: "native"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m, _ := p.resolveModel("old"); m.output != outputNative {
+		t.Errorf("structured_output native: output = %v", m.output)
+	}
+}
+
+func TestThinkingBudgets(t *testing.T) {
+	p, err := NewFromConfig(Config{Region: "us-east-1", AllowUnlistedModels: true,
+		ThinkingBudgets: map[string]int{"low": 2000, "max": 32000},
+		Models:          map[string]ModelConfig{"c": {ID: "anthropic.claude-sonnet-4-20250514-v1:0"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"c", "anthropic.claude-3-7-sonnet-20250219-v1:0"} {
+		m, _ := p.resolveModel(name)
+		got := []int32{m.budgets.budget("minimal"), m.budgets.budget("low"), m.budgets.budget("medium"), m.budgets.budget("max"), m.budgets.budget("none")}
+		if want := []int32{1024, 2000, 2048, 32000, 0}; !slices.Equal(got, want) {
+			t.Errorf("%s: budgets = %v, want %v", name, got, want)
+		}
+	}
+	if defaultThinkingBudgets != (thinkingBudgets{1024, 1024, 2048, 4096, 8192, 16384}) {
+		t.Errorf("defaults changed: %v", defaultThinkingBudgets)
+	}
+	for cfg, want := range map[string]map[string]int{
+		`thinking_budgets: "huge" is not one of`:            {"huge": 4096},
+		`thinking_budgets: medium is 1023; it must be 1024`: {"medium": 1023},
+		`thinking_budgets: high is 0`:                       {"high": 0},
+	} {
+		_, err := NewFromConfig(Config{Region: "us-east-1", ThinkingBudgets: want})
+		if err == nil || !strings.Contains(err.Error(), cfg) {
+			t.Errorf("%v: error = %v, want %q", want, err, cfg)
+		}
 	}
 }
 
@@ -398,6 +457,35 @@ func TestNewFromConfigCacheAndOutput(t *testing.T) {
 	}
 }
 
+func TestForcedAndRequestPoints(t *testing.T) {
+	p, err := NewFromConfig(Config{
+		Region:              "us-east-1",
+		AllowUnlistedModels: true,
+		Models: map[string]ModelConfig{
+			"default":    {ID: "us.anthropic.claude-sonnet-5-5"},
+			"native":     {ID: "us.anthropic.claude-sonnet-5-5", ForcedToolChoice: "native"},
+			"auto":       {ID: "us.anthropic.claude-sonnet-5-5", ForcedToolChoice: "auto", RequestInjectionPoints: true},
+			"nova-auto":  {ID: "amazon.nova-2-lite-v1:0", StructuredOutput: "native", ForcedToolChoice: "auto"},
+			"nova-point": {ID: "amazon.nova-2-lite-v1:0", RequestInjectionPoints: true},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for alias, want := range map[string][2]bool{
+		"default": {false, false}, "native": {false, false}, "auto": {true, true},
+		"nova-auto": {true, false}, "nova-point": {false, true}, "anthropic.claude-opus-5-5": {false, false},
+	} {
+		m, err := p.resolveModel(alias)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := [2]bool{m.forcedAuto, m.requestPoints}; got != want {
+			t.Errorf("%s: forcedAuto, requestPoints = %v, want %v", alias, got, want)
+		}
+	}
+}
+
 func TestCacheModeDefaults(t *testing.T) {
 	p, err := NewFromConfig(Config{
 		Region:              "us-east-1",
@@ -466,6 +554,19 @@ func TestNewFromConfigCacheErrors(t *testing.T) {
 		{"strict: other family", func(c *Config) {
 			c.Models["x"] = ModelConfig{ID: "meta.llama3-70b-instruct-v1:0", CacheControlMode: "strict", CacheControlInjectionPoints: []InjectionPoint{{Location: "message", Index: intp(0)}}}
 		}, `model "x": cache_control_injection_points[0] (message): the other family cannot cache messages, and cache_control_mode is strict`},
+		{"forced_tool_choice value", func(c *Config) { c.Models["x"] = ModelConfig{ID: "m.x", ForcedToolChoice: "any"} }, `model "x": forced_tool_choice "any" is not one of "native", "auto"`},
+		{"forced auto with tool output", func(c *Config) {
+			c.Models["x"] = ModelConfig{ID: "us.anthropic.claude-sonnet-5-5", StructuredOutput: "tool", ForcedToolChoice: "auto"}
+		}, `model "x": forced_tool_choice "auto" cannot be used with structured_output "tool"`},
+		{"forced auto on nova default", func(c *Config) {
+			c.Models["x"] = ModelConfig{ID: "amazon.nova-2-lite-v1:0", ForcedToolChoice: "auto"}
+		}, `model "x": forced_tool_choice "auto" cannot be used with structured_output "tool"`},
+		{"forced on embeddings", func(c *Config) {
+			c.Models["x"] = ModelConfig{ID: "cohere.embed-v4:0", ForcedToolChoice: "native"}
+		}, `model "x": forced_tool_choice does not apply to the cohere-embed-v4 family`},
+		{"request points on embeddings", func(c *Config) {
+			c.Models["x"] = ModelConfig{ID: "cohere.embed-v4:0", RequestInjectionPoints: true}
+		}, `model "x": request_injection_points does not apply to the cohere-embed-v4 family`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

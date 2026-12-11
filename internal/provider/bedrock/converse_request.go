@@ -9,6 +9,8 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -33,6 +35,24 @@ type converseRequest struct {
 	// IncludeUsage is stream_options.include_usage: the stream ends with a
 	// usage chunk.
 	IncludeUsage bool
+	// additionalFields collects additionalModelRequestFields until
+	// finishAdditionalFields builds the document.
+	additionalFields map[string]any
+}
+
+// mergeAdditionalField sets one key of additionalModelRequestFields and
+// keeps the keys other features set.
+func (r *converseRequest) mergeAdditionalField(key string, value any) {
+	if r.additionalFields == nil {
+		r.additionalFields = make(map[string]any, 1)
+	}
+	r.additionalFields[key] = value
+}
+
+func (r *converseRequest) finishAdditionalFields() {
+	if r.additionalFields != nil {
+		r.AdditionalModelRequestFields = document.NewLazyDocument(r.additionalFields)
+	}
 }
 
 // Top-level OpenAI parameters fall in three classes. A parameter listed in
@@ -41,15 +61,18 @@ type converseRequest struct {
 //
 //	translated: messages, max_tokens, max_completion_tokens, temperature,
 //	            top_p, stop, tools, tool_choice, stream_options,
-//	            response_format, reasoning_effort, thinking
+//	            response_format, reasoning_effort, thinking,
+//	            cache_control_injection_points (request_injection_points)
 //	ignored:    model, provider, stream, user, metadata, store, n (1),
-//	            logprobs (false)
-//	rejected:   n (other than 1), logprobs (true), seed, any other name
+//	            logprobs (false), parallel_tool_calls (true),
+//	            frequency_penalty (0), presence_penalty (0)
+//	rejected:   n (other than 1), logprobs (true), seed, other values of
+//	            the ignored defaults, any other name
 //
 // Message fields: cache_control (on a message, content part or tool) and
 // assistant thinking_blocks are translated; drop_params "cache_control"
-// strips every marker. reasoning_content and unknown message fields are
-// ignored.
+// strips every client marker. reasoning_content and unknown message fields
+// are ignored.
 
 // openAIRequest is the parsed body. Each field is set only when the
 // client sent it and the alias does not drop it.
@@ -68,6 +91,20 @@ type openAIRequest struct {
 	ResponseFormat  *oaResponseFormat
 	ReasoningEffort *string
 	Thinking        map[string]any
+	// cache_control_injection_points is returned beside this struct, which
+	// it would push into the next allocation size class.
+}
+
+// cacheInjectBodyPoint is one cache_control_injection_points entry in a
+// request body; it has the config key's shape.
+type cacheInjectBodyPoint struct {
+	Location string `json:"location"`
+	Role     string `json:"role"`
+	Index    *int   `json:"index"`
+	Control  *struct {
+		Type string `json:"type"`
+		TTL  string `json:"ttl"`
+	} `json:"control"`
 }
 
 type oaMessage struct {
@@ -152,11 +189,25 @@ type oaResponseFormat struct {
 // buildConverseRequest translates an OpenAI chat body for alias m. A
 // request butter cannot translate is a 400 ProviderError.
 func buildConverseRequest(body []byte, m *model) (*converseRequest, error) {
-	req, err := parseOpenAIRequest(body, m)
+	req, bodyPoints, err := parseOpenAIRequest(body, m)
 	if err != nil {
 		return nil, err
 	}
 	b := requestBuilder{m: m, dropCache: m.drops("cache_control")}
+	points := m.points
+	if bodyPoints != nil {
+		if points, err = cacheInjectBodyPoints(m, bodyPoints); err != nil {
+			return nil, err
+		}
+	}
+	if points != nil {
+		// Injected markers survive drop_params: strip the client's first.
+		if b.dropCache {
+			cacheInjectStripClient(req)
+			b.dropCache = false
+		}
+		cacheInjectApply(req, *points)
+	}
 	cr := &converseRequest{IncludeUsage: req.StreamOptions != nil && req.StreamOptions.IncludeUsage}
 	if err := b.messages(cr, req.Messages); err != nil {
 		return nil, err
@@ -164,54 +215,66 @@ func buildConverseRequest(body []byte, m *model) (*converseRequest, error) {
 	if err := inferenceConfig(cr, req); err != nil {
 		return nil, err
 	}
-	if err := b.toolConfig(cr, req.Tools, req.ToolChoice); err != nil {
+	fallback, err := responseFormat(cr, m, req.ResponseFormat)
+	if err != nil {
 		return nil, err
 	}
-	if err := responseFormat(cr, req.ResponseFormat); err != nil {
+	if err := b.toolConfig(cr, req, fallback); err != nil {
 		return nil, err
 	}
 	if err := reasoning(cr, m, req); err != nil {
 		return nil, err
 	}
+	cr.finishAdditionalFields()
 	return cr, nil
 }
 
 // parseOpenAIRequest decodes the body in one pass, key by key, so dropped
-// and unknown parameters are found without a second parse.
-func parseOpenAIRequest(body []byte, m *model) (*openAIRequest, error) {
+// and unknown parameters are found without a second parse. bodyPoints is
+// the body's cache_control_injection_points when the alias accepts them
+// and the body sent a list (an empty one included).
+func parseOpenAIRequest(body []byte, m *model) (req *openAIRequest, bodyPoints []cacheInjectBodyPoint, err error) {
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber() // tool schemas and thinking keep their numbers exact
 	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
-		return nil, badRequest("invalid request body: not a JSON object")
+		return nil, nil, badRequest("invalid request body: not a JSON object")
 	}
-	req := &openAIRequest{}
+	req = &openAIRequest{}
 	for dec.More() {
 		tok, err := dec.Token()
 		if err != nil {
-			return nil, invalidBody(err)
+			return nil, nil, invalidBody(err)
 		}
 		key, ok := tok.(string)
 		if !ok {
-			return nil, badRequest("invalid request body: object key is not a string")
+			return nil, nil, badRequest("invalid request body: object key is not a string")
 		}
 		if m.drops(key) {
 			var skip json.RawMessage
 			if err := dec.Decode(&skip); err != nil {
-				return nil, invalidBody(err)
+				return nil, nil, invalidBody(err)
 			}
 			continue
 		}
+		if key == "cache_control_injection_points" && m.requestPoints {
+			pts := new([]cacheInjectBodyPoint) // allocated only for this key
+			if err := decodeError(key, dec.Decode(pts)); err != nil {
+				return nil, nil, err
+			}
+			bodyPoints = *pts
+			continue
+		}
 		if err := req.decode(key, dec); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	if _, err := dec.Token(); err != nil {
-		return nil, invalidBody(err)
+		return nil, nil, invalidBody(err)
 	}
 	if len(req.Messages) == 0 {
-		return nil, badRequest("messages must not be empty")
+		return nil, nil, badRequest("messages must not be empty")
 	}
-	return req, nil
+	return req, bodyPoints, nil
 }
 
 var jsonNull = []byte("null")
@@ -269,10 +332,32 @@ func decodeOther(key string, dec *json.Decoder) error {
 		if err := dec.Decode(&on); err != nil || on == nil || !*on {
 			return err
 		}
+	case "parallel_tool_calls", "frequency_penalty", "presence_penalty":
+		return decodeNoOpDefault(key, dec)
 	default:
 		var raw json.RawMessage
 		if err := dec.Decode(&raw); err != nil || bytes.Equal(raw, jsonNull) || ignoredParams[key] {
 			return err
+		}
+	}
+	return unsupported(key)
+}
+
+// decodeNoOpDefault accepts null and the OpenAI default, which asks Bedrock
+// for nothing: parallel_tool_calls true, or a penalty of the number 0.
+// json.Number is not used for the penalty: it also takes the string "0".
+func decodeNoOpDefault(key string, dec *json.Decoder) error {
+	var raw json.RawMessage
+	if err := dec.Decode(&raw); err != nil || bytes.Equal(raw, jsonNull) {
+		return err
+	}
+	if key == "parallel_tool_calls" {
+		if string(raw) == "true" {
+			return nil
+		}
+	} else if raw[0] != '"' {
+		if f, err := strconv.ParseFloat(string(raw), 64); err == nil && f == 0 {
+			return nil
 		}
 	}
 	return unsupported(key)
@@ -346,6 +431,35 @@ func toDocument(v any) any {
 type requestBuilder struct {
 	m         *model
 	dropCache bool
+	// toolHistory is set when the messages carry toolUse or toolResult
+	// blocks: Bedrock then needs a toolConfig.
+	toolHistory bool
+	// msg and site are the message being translated, for cache markers.
+	msg  int
+	site cacheSite
+}
+
+// cacheMarkerAt is where a cache marker sits: tools[index], or
+// messages[index] with part -1 or messages[index].content[part].
+type cacheMarkerAt struct {
+	site        cacheSite
+	index, part int
+}
+
+func (at cacheMarkerAt) path() string {
+	switch {
+	case at.site == cacheTools:
+		return fmt.Sprintf("tools[%d].cache_control", at.index)
+	case at.part >= 0:
+		return fmt.Sprintf("messages[%d].content[%d].cache_control", at.index, at.part)
+	}
+	return fmt.Sprintf("messages[%d].cache_control", at.index)
+}
+
+// at is the place of a marker on part of the current message, or on the
+// message itself for part -1.
+func (b *requestBuilder) at(part int) cacheMarkerAt {
+	return cacheMarkerAt{site: b.site, index: b.msg, part: part}
 }
 
 // messages fills System and Messages. Converse needs alternating roles,
@@ -353,8 +467,10 @@ type requestBuilder struct {
 func (b *requestBuilder) messages(cr *converseRequest, msgs []oaMessage) error {
 	for i := range msgs {
 		msg := &msgs[i]
+		b.msg, b.site = i, cacheMessages
 		switch msg.Role {
 		case "system", "developer":
+			b.site = cacheSystem
 			if err := b.system(cr, msg); err != nil {
 				return err
 			}
@@ -369,8 +485,10 @@ func (b *requestBuilder) messages(cr *converseRequest, msgs []oaMessage) error {
 			if err != nil {
 				return err
 			}
+			b.toolHistory = b.toolHistory || len(msg.ToolCalls) > 0
 			cr.appendTurn(types.ConversationRoleAssistant, blocks)
 		case "tool":
+			b.toolHistory = true
 			blocks, err := b.toolResult(msg)
 			if err != nil {
 				return err
@@ -406,13 +524,13 @@ func (b *requestBuilder) system(cr *converseRequest, msg *oaMessage) error {
 		if part.Text != "" {
 			cr.System = append(cr.System, &types.SystemContentBlockMemberText{Value: part.Text})
 		}
-		if cp, err := b.cachePoint(part.CacheControl); err != nil {
+		if cp, err := b.cachePoint(part.CacheControl, b.at(i)); err != nil {
 			return err
 		} else if cp != nil {
 			cr.System = append(cr.System, &types.SystemContentBlockMemberCachePoint{Value: *cp})
 		}
 	}
-	cp, err := b.cachePoint(msg.CacheControl)
+	cp, err := b.cachePoint(msg.CacheControl, b.at(-1))
 	if err != nil {
 		return err
 	}
@@ -444,11 +562,11 @@ func (b *requestBuilder) userBlocks(msg *oaMessage) ([]types.ContentBlock, error
 			return nil, badRequest(fmt.Sprintf("content part %q is not supported", part.Type))
 		}
 		var err error
-		if blocks, err = b.appendCachePoint(blocks, part.CacheControl); err != nil {
+		if blocks, err = b.appendCachePoint(blocks, part.CacheControl, i); err != nil {
 			return nil, err
 		}
 	}
-	return b.appendCachePoint(blocks, msg.CacheControl)
+	return b.appendCachePoint(blocks, msg.CacheControl, -1)
 }
 
 // assistantBlocks orders a turn as Converse expects: reasoning sent back,
@@ -489,7 +607,7 @@ func (b *requestBuilder) assistantBlocks(msg *oaMessage) ([]types.ContentBlock, 
 			blocks = append(blocks, &types.ContentBlockMemberText{Value: part.Text})
 		}
 		var err error
-		if blocks, err = b.appendCachePoint(blocks, part.CacheControl); err != nil {
+		if blocks, err = b.appendCachePoint(blocks, part.CacheControl, i); err != nil {
 			return nil, err
 		}
 	}
@@ -505,7 +623,7 @@ func (b *requestBuilder) assistantBlocks(msg *oaMessage) ([]types.ContentBlock, 
 			Input:     input,
 		}})
 	}
-	return b.appendCachePoint(blocks, msg.CacheControl)
+	return b.appendCachePoint(blocks, msg.CacheControl, -1)
 }
 
 func toolArguments(args string) (document.Interface, error) {
@@ -538,7 +656,7 @@ func (b *requestBuilder) toolResult(msg *oaMessage) ([]types.ContentBlock, error
 	if msg.Content.Text != "" {
 		content = append(content, &types.ToolResultContentBlockMemberText{Value: msg.Content.Text})
 	}
-	marker := msg.CacheControl
+	marker, markerPart := msg.CacheControl, -1
 	for i := range msg.Content.Parts {
 		part := &msg.Content.Parts[i]
 		if part.Type != "text" {
@@ -546,14 +664,14 @@ func (b *requestBuilder) toolResult(msg *oaMessage) ([]types.ContentBlock, error
 		}
 		content = append(content, &types.ToolResultContentBlockMemberText{Value: part.Text})
 		if part.CacheControl != nil {
-			marker = part.CacheControl
+			marker, markerPart = part.CacheControl, i
 		}
 	}
 	blocks := []types.ContentBlock{&types.ContentBlockMemberToolResult{Value: types.ToolResultBlock{
 		ToolUseId: aws.String(msg.ToolCallID),
 		Content:   content,
 	}}}
-	return b.appendCachePoint(blocks, marker)
+	return b.appendCachePoint(blocks, marker, markerPart)
 }
 
 // imageBlock decodes a base64 data URI. Converse takes image bytes, not
@@ -594,9 +712,11 @@ func imageBlock(u *oaImageURL) (types.ContentBlock, error) {
 	}}, nil
 }
 
-// cachePoint translates a cache_control marker. It returns nil when there
-// is no marker or the alias drops cache_control.
-func (b *requestBuilder) cachePoint(cc *oaCacheControl) (*types.CachePointBlock, error) {
+// cachePoint translates a cache_control marker at at. It returns nil when
+// there is no marker, the alias drops cache_control, or the family cannot
+// cache there in soft mode (strict mode: a 400 naming the place). A ttl
+// the family cannot take is dropped the same way.
+func (b *requestBuilder) cachePoint(cc *oaCacheControl, at cacheMarkerAt) (*types.CachePointBlock, error) {
 	if cc == nil || b.dropCache {
 		return nil, nil
 	}
@@ -613,11 +733,175 @@ func (b *requestBuilder) cachePoint(cc *oaCacheControl) (*types.CachePointBlock,
 	default:
 		return nil, badRequest(fmt.Sprintf("cache_control ttl %q is not supported; use \"5m\" or \"1h\"", cc.TTL))
 	}
+	f, strict := b.m.family, b.m.cacheMode == cacheStrict
+	if !f.canCache(at.site) {
+		if strict {
+			return nil, badRequest(fmt.Sprintf("%q: the %v family cannot cache %v, and cache_control_mode is strict", at.path(), f, at.site))
+		}
+		return nil, nil
+	}
+	if cp.Ttl != "" && !f.canCache(cacheTTL) {
+		if strict {
+			return nil, badRequest(fmt.Sprintf("%q: the %v family cannot take a cache ttl, and cache_control_mode is strict", at.path()+".ttl", f))
+		}
+		cp.Ttl = ""
+	}
 	return cp, nil
 }
 
-func (b *requestBuilder) appendCachePoint(blocks []types.ContentBlock, cc *oaCacheControl) ([]types.ContentBlock, error) {
-	cp, err := b.cachePoint(cc)
+// cacheInjectMax caps the markers in one request, the client's included.
+const cacheInjectMax = 4
+
+// Injected markers, one per ttl. Translation only reads them, so requests
+// share them.
+var (
+	cacheInjectDefault = oaCacheControl{Type: "ephemeral"}
+	cacheInject5m      = oaCacheControl{Type: "ephemeral", TTL: "5m"}
+	cacheInject1h      = oaCacheControl{Type: "ephemeral", TTL: "1h"}
+)
+
+func cacheInjectMarker(ttl string) *oaCacheControl {
+	switch ttl {
+	case "5m":
+		return &cacheInject5m
+	case "1h":
+		return &cacheInject1h
+	}
+	return &cacheInjectDefault
+}
+
+// cacheInjectBodyPoints checks a body's cache_control_injection_points by
+// the startup rules, under the alias's cache mode: a malformed point, or in
+// strict mode one the family cannot take, is a 400; soft mode drops it.
+func cacheInjectBodyPoints(m *model, body []cacheInjectBodyPoint) (*[]injectionPoint, error) {
+	points := make([]InjectionPoint, len(body))
+	for i, bp := range body {
+		points[i] = InjectionPoint{Location: bp.Location, Role: bp.Role, Index: bp.Index}
+		if c := bp.Control; c != nil {
+			points[i].Control = &CacheControl{Type: c.Type, TTL: c.TTL}
+		}
+	}
+	out, err := buildPoints(m.family, m.cacheMode, points, func(string) {})
+	if err != nil {
+		return nil, badRequest(err.Error())
+	}
+	return out, nil
+}
+
+// cacheInjectStripClient removes every client marker, for an alias that
+// drops cache_control but injects its own.
+func cacheInjectStripClient(req *openAIRequest) {
+	for i := range req.Messages {
+		msg := &req.Messages[i]
+		msg.CacheControl = nil
+		for j := range msg.Content.Parts {
+			msg.Content.Parts[j].CacheControl = nil
+		}
+	}
+	for i := range req.Tools {
+		req.Tools[i].CacheControl = nil
+	}
+}
+
+// cacheInjectApply adds markers at points, in order, until the request
+// holds cacheInjectMax. A message or tool list the client already marked
+// is skipped, so the client's marker and ttl win.
+func cacheInjectApply(req *openAIRequest, points []injectionPoint) {
+	n := cacheInjectCount(req)
+	for i := range points {
+		if n >= cacheInjectMax {
+			return
+		}
+		n = cacheInjectPoint(req, &points[i], n)
+	}
+}
+
+// cacheInjectPoint adds the markers for one point to a request holding n
+// and returns the new count.
+func cacheInjectPoint(req *openAIRequest, pt *injectionPoint, n int) int {
+	cc := cacheInjectMarker(pt.ttl)
+	switch pt.location {
+	case pointMessageIndex:
+		j := pt.index
+		if j < 0 {
+			j += len(req.Messages)
+		}
+		if j >= 0 && j < len(req.Messages) && cacheInjectMessage(&req.Messages[j], cc) {
+			n++
+		}
+	case pointMessageRole:
+		for j := range req.Messages {
+			if n >= cacheInjectMax {
+				break
+			}
+			if req.Messages[j].Role == pt.role && cacheInjectMessage(&req.Messages[j], cc) {
+				n++
+			}
+		}
+	case pointToolConfig:
+		if len(req.Tools) > 0 && !slices.ContainsFunc(req.Tools, func(t oaTool) bool { return t.CacheControl != nil }) {
+			req.Tools[len(req.Tools)-1].CacheControl = cc
+			n++
+		}
+	}
+	return n
+}
+
+// cacheInjectCount counts the markers a request already carries.
+func cacheInjectCount(req *openAIRequest) int {
+	n := 0
+	for i := range req.Messages {
+		msg := &req.Messages[i]
+		if msg.CacheControl != nil {
+			n++
+		}
+		for j := range msg.Content.Parts {
+			if msg.Content.Parts[j].CacheControl != nil {
+				n++
+			}
+		}
+	}
+	for i := range req.Tools {
+		if req.Tools[i].CacheControl != nil {
+			n++
+		}
+	}
+	return n
+}
+
+// cacheInjectMessage marks msg: string content on the message, array
+// content on its last image or non-empty text part (an empty one sends no
+// block). It reports false, changing nothing, for a message already marked
+// or with neither.
+func cacheInjectMessage(msg *oaMessage, cc *oaCacheControl) bool {
+	if msg.CacheControl != nil {
+		return false
+	}
+	last := -1
+	for j := range msg.Content.Parts {
+		part := &msg.Content.Parts[j]
+		if part.CacheControl != nil {
+			return false
+		}
+		if part.Type == "text" && part.Text != "" || part.Type == "image_url" {
+			last = j
+		}
+	}
+	switch {
+	case last >= 0:
+		msg.Content.Parts[last].CacheControl = cc
+	case len(msg.Content.Parts) == 0 && msg.Content.Text != "":
+		msg.CacheControl = cc
+	default:
+		return false
+	}
+	return true
+}
+
+// appendCachePoint appends the marker of part (or of the message, for -1)
+// of the current message.
+func (b *requestBuilder) appendCachePoint(blocks []types.ContentBlock, cc *oaCacheControl, part int) ([]types.ContentBlock, error) {
+	cp, err := b.cachePoint(cc, b.at(part))
 	if err != nil || cp == nil {
 		return blocks, err
 	}
@@ -649,15 +933,78 @@ func inferenceConfig(cr *converseRequest, req *openAIRequest) error {
 	return nil
 }
 
-func (b *requestBuilder) toolConfig(cr *converseRequest, tools []oaTool, choiceRaw json.RawMessage) error {
-	if len(tools) == 0 {
+// structuredFallbackTool is the forced output tool that carries a
+// json_schema response_format on an alias whose path is outputTool.
+type structuredFallbackTool struct {
+	description string
+	schema      []byte // the client's schema, as sent
+}
+
+// add appends the output tool to tc and returns the tool choice. With no
+// client tool to call, the output tool is forced; otherwise the model may
+// call any tool, unless the client named one.
+func (out *structuredFallbackTool) add(tc *types.ToolConfiguration, choice types.ToolChoice, force bool) types.ToolChoice {
+	tc.Tools = append(tc.Tools, &types.ToolMemberToolSpec{Value: types.ToolSpecification{
+		Name:        aws.String(outputToolName),
+		Description: optional(out.description),
+		InputSchema: &types.ToolInputSchemaMemberJson{Value: requestRawDocument{raw: out.schema}},
+	}})
+	if force {
+		return &types.ToolChoiceMemberTool{Value: types.SpecificToolChoice{Name: aws.String(outputToolName)}}
+	}
+	if _, named := choice.(*types.ToolChoiceMemberTool); named {
+		return choice
+	}
+	return &types.ToolChoiceMemberAny{}
+}
+
+// toolHistorySchema is the input schema of a tool butter declares only
+// because the history uses it.
+var toolHistorySchema = requestRawDocument{raw: []byte(`{"type":"object"}`)}
+
+// toolConfig fills ToolConfig from the client's tools, the tool history and
+// the structured output fallback. Bedrock rejects toolUse or toolResult
+// blocks without a toolConfig, so the history always gets one: the client's
+// tools (with no toolChoice on none), else one spec per name it uses.
+func (b *requestBuilder) toolConfig(cr *converseRequest, req *openAIRequest, out *structuredFallbackTool) error {
+	tools := req.Tools
+	if slices.ContainsFunc(tools, func(t oaTool) bool { return t.Function.Name == outputToolName }) {
+		return badRequest(fmt.Sprintf("tool name %q is reserved", outputToolName))
+	}
+	var choice types.ToolChoice
+	sendClient, none := false, false
+	if len(tools) > 0 {
+		var err error
+		if choice, none, err = toolChoice(req.ToolChoice, b.m.forcedAuto); err != nil {
+			return err
+		}
+		sendClient = !none || b.toolHistory
+	}
+	fromHistory := len(tools) == 0 && b.toolHistory
+	if !sendClient && !fromHistory && out == nil {
 		return nil
 	}
-	choice, none, err := toolChoice(choiceRaw)
-	if err != nil || none {
-		return err
+	tc := &types.ToolConfiguration{Tools: make([]types.Tool, 0, len(tools)+1)}
+	switch {
+	case sendClient:
+		if err := b.clientTools(tc, tools); err != nil {
+			return err
+		}
+	case fromHistory:
+		toolHistorySpecs(tc, req.Messages, out != nil)
 	}
-	tc := &types.ToolConfiguration{Tools: make([]types.Tool, 0, len(tools)), ToolChoice: choice}
+	if out != nil {
+		choice = out.add(tc, choice, !sendClient || none)
+	}
+	if len(tc.Tools) == 0 {
+		return nil // a history of tool results only names no tool
+	}
+	tc.ToolChoice = choice // nil on none, unless the fallback forces its tool
+	cr.ToolConfig = tc
+	return nil
+}
+
+func (b *requestBuilder) clientTools(tc *types.ToolConfiguration, tools []oaTool) error {
 	for i := range tools {
 		t := &tools[i]
 		if t.Type != "function" {
@@ -672,7 +1019,7 @@ func (b *requestBuilder) toolConfig(cr *converseRequest, tools []oaTool, choiceR
 			Description: optional(t.Function.Description),
 			InputSchema: &types.ToolInputSchemaMemberJson{Value: requestRawDocument{raw: schema}},
 		}})
-		cp, err := b.cachePoint(t.CacheControl)
+		cp, err := b.cachePoint(t.CacheControl, cacheMarkerAt{site: cacheTools, index: i})
 		if err != nil {
 			return err
 		}
@@ -680,13 +1027,33 @@ func (b *requestBuilder) toolConfig(cr *converseRequest, tools []oaTool, choiceR
 			tc.Tools = append(tc.Tools, &types.ToolMemberCachePoint{Value: *cp})
 		}
 	}
-	cr.ToolConfig = tc
 	return nil
 }
 
+// toolHistorySpecs adds one spec per tool name the assistant turns call,
+// in first-use order. skipOutput leaves out the output tool's name, which
+// the fallback adds itself.
+func toolHistorySpecs(tc *types.ToolConfiguration, msgs []oaMessage, skipOutput bool) {
+	var names []string
+	for i := range msgs {
+		for j := range msgs[i].ToolCalls {
+			name := msgs[i].ToolCalls[j].Function.Name
+			if name == "" || skipOutput && name == outputToolName || slices.Contains(names, name) {
+				continue
+			}
+			names = append(names, name)
+			tc.Tools = append(tc.Tools, &types.ToolMemberToolSpec{Value: types.ToolSpecification{
+				Name:        aws.String(name),
+				InputSchema: &types.ToolInputSchemaMemberJson{Value: toolHistorySchema},
+			}})
+		}
+	}
+}
+
 // toolChoice maps auto / required / a named function to auto / any /
-// tool. none means the request carries no tools.
-func toolChoice(raw json.RawMessage) (choice types.ToolChoice, none bool, err error) {
+// tool; with forcedAuto, all three to auto. none means the request offers
+// no tools.
+func toolChoice(raw json.RawMessage, forcedAuto bool) (choice types.ToolChoice, none bool, err error) {
 	if raw == nil || bytes.Equal(raw, jsonNull) {
 		return nil, false, nil
 	}
@@ -697,6 +1064,9 @@ func toolChoice(raw json.RawMessage) (choice types.ToolChoice, none bool, err er
 		case "auto":
 			return &types.ToolChoiceMemberAuto{}, false, nil
 		case "required":
+			if forcedAuto {
+				return &types.ToolChoiceMemberAuto{}, false, nil
+			}
 			return &types.ToolChoiceMemberAny{}, false, nil
 		case "none":
 			return nil, true, nil
@@ -712,29 +1082,36 @@ func toolChoice(raw json.RawMessage) (choice types.ToolChoice, none bool, err er
 	if err := json.Unmarshal(raw, &named); err != nil || named.Type != "function" || named.Function.Name == "" {
 		return nil, false, badRequest(`tool_choice must be "auto", "required", "none" or a named function`)
 	}
+	if forcedAuto {
+		return &types.ToolChoiceMemberAuto{}, false, nil
+	}
 	return &types.ToolChoiceMemberTool{Value: types.SpecificToolChoice{Name: aws.String(named.Function.Name)}}, false, nil
 }
 
-// responseFormat maps json_schema to Converse structured output. text and
-// json_object send nothing: Converse has no schema-less JSON mode.
-func responseFormat(cr *converseRequest, rf *oaResponseFormat) error {
+// responseFormat maps json_schema to Converse structured output, or for an
+// alias on the tool path returns the output tool. text and json_object
+// send nothing: Converse has no schema-less JSON mode.
+func responseFormat(cr *converseRequest, m *model, rf *oaResponseFormat) (*structuredFallbackTool, error) {
 	if rf == nil {
-		return nil
+		return nil, nil
 	}
 	switch rf.Type {
 	case "text", "json_object":
-		return nil
+		return nil, nil
 	case "json_schema":
 	default:
-		return badRequest(fmt.Sprintf("response_format type %q is not supported", rf.Type))
+		return nil, badRequest(fmt.Sprintf("response_format type %q is not supported", rf.Type))
 	}
 	js := rf.JSONSchema
 	if js == nil || len(js.Schema) == 0 || bytes.Equal(js.Schema, jsonNull) {
-		return badRequest("response_format json_schema needs a schema")
+		return nil, badRequest("response_format json_schema needs a schema")
+	}
+	if m.output == outputTool {
+		return structuredFallback(js.Schema, js.Description)
 	}
 	schema, err := strictSchema(js.Schema)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	cr.outputConfig().TextFormat = &types.OutputFormat{
 		Type: types.OutputFormatTypeJsonSchema,
@@ -744,7 +1121,22 @@ func responseFormat(cr *converseRequest, rf *oaResponseFormat) error {
 			Description: optional(js.Description),
 		}},
 	}
-	return nil
+	return nil, nil
+}
+
+// structuredFallback checks a schema for the output tool: a tool input is
+// an object, so its top level must be type "object".
+func structuredFallback(schema []byte, description string) (*structuredFallbackTool, error) {
+	var top struct {
+		Type json.RawMessage `json:"type"`
+	}
+	if schema[0] != '{' || json.Unmarshal(schema, &top) != nil {
+		return nil, badRequest("response_format json_schema schema must be a JSON object")
+	}
+	if string(top.Type) != `"object"` {
+		return nil, badRequest(`response_format json_schema schema must have type "object" on this model, which takes structured output as a tool call`)
+	}
+	return &structuredFallbackTool{description: description, schema: schema}, nil
 }
 
 // strictSchema returns the schema compacted, with "additionalProperties":
@@ -909,20 +1301,15 @@ func (r *converseRequest) outputConfig() *types.OutputConfig {
 	return r.OutputConfig
 }
 
-// thinkingBudgets are the budget_tokens sent to Claude older than 4.6 for
-// each reasoning_effort.
-var thinkingBudgets = map[string]int32{
-	"minimal": 1024, "low": 1024, "medium": 2048, "high": 4096, "xhigh": 8192, "max": 16384,
-}
-
 // budgetHeadroom is added to a mapped budget for maxTokens when the client
 // sent none: Bedrock rejects maxTokens at or below the budget.
 const budgetHeadroom = 4096
 
 // reasoning maps reasoning_effort and the thinking extension. Claude 4.6
 // and later: adaptive thinking plus outputConfig.effort. Older Claude: a
-// thinking budget. Nova: reasoningConfig. A client thinking object is sent
-// as is and replaces butter's own. Model-specific limits are left to Bedrock.
+// thinking budget. Nova: reasoningConfig. A client thinking object replaces
+// butter's own; on adaptive Claude an enabled one becomes adaptive.
+// Model-specific limits are left to Bedrock.
 func reasoning(cr *converseRequest, m *model, req *openAIRequest) error {
 	if req.ReasoningEffort == nil && req.Thinking == nil {
 		return nil
@@ -935,10 +1322,13 @@ func reasoning(cr *converseRequest, m *model, req *openAIRequest) error {
 	if m.family == familyNova {
 		key, value = novaReasoning(*req.ReasoningEffort) // checkReasoning: Nova sends no thinking
 	} else {
-		key, value = claudeReasoning(cr, m.adaptive, req)
+		var err error
+		if key, value, err = claudeReasoning(cr, m, req); err != nil {
+			return err
+		}
 	}
 	if key != "" {
-		cr.AdditionalModelRequestFields = document.NewLazyDocument(map[string]any{key: value})
+		cr.mergeAdditionalField(key, value)
 	}
 	return nil
 }
@@ -991,33 +1381,77 @@ func novaReasoning(effort string) (string, any) {
 
 // claudeReasoning returns the additionalModelRequestFields entry for a
 // Claude alias, or an empty key for none, and sets effort and maxTokens.
-func claudeReasoning(cr *converseRequest, adaptive bool, req *openAIRequest) (string, any) {
+func claudeReasoning(cr *converseRequest, m *model, req *openAIRequest) (string, any, error) {
 	var e string
 	if req.ReasoningEffort != nil {
 		e = *req.ReasoningEffort
 	}
 	switch {
 	case req.Thinking != nil:
-		if adaptive && e != "" {
+		if m.adaptive && e != "" {
 			cr.outputConfig().Effort = aws.String(effortLevel(e))
 		}
-		return "thinking", toDocument(req.Thinking)
-	case e == "none" && adaptive:
-		return "thinking", map[string]any{"type": "disabled"}
+		if m.adaptive && req.Thinking["type"] == "enabled" {
+			return "thinking", adaptiveThinking(req.Thinking), nil
+		}
+		return "thinking", toDocument(req.Thinking), nil
+	case e == "none" && m.adaptive:
+		return "thinking", map[string]any{"type": "disabled"}, nil
 	case e == "none":
-		return "", nil // thinking is off by default on older Claude
-	case adaptive:
+		return "", nil, nil // thinking is off by default on older Claude
+	case m.adaptive:
 		cr.outputConfig().Effort = aws.String(effortLevel(e))
-		return "thinking", map[string]any{"type": "adaptive", "display": "summarized"}
+		return "thinking", map[string]any{"type": "adaptive", "display": "summarized"}, nil
 	}
-	budget := thinkingBudgets[e]
+	budget, err := thinkingBudget(cr, req, m.budgets.budget(e))
+	if err != nil {
+		return "", nil, err
+	}
+	return "thinking", map[string]any{"type": "enabled", "budget_tokens": budget}, nil
+}
+
+// adaptiveThinking turns an enabled thinking object into adaptive thinking,
+// which Claude 4.6 and later require: the budget is dropped (effort comes
+// from reasoning_effort) and display defaults to summarized.
+func adaptiveThinking(t map[string]any) map[string]any {
+	out := make(map[string]any, len(t)+1)
+	for k, v := range t {
+		if k != "budget_tokens" {
+			out[k] = toDocument(v)
+		}
+	}
+	out["type"] = "adaptive"
+	if _, ok := out["display"]; !ok {
+		out["display"] = "summarized"
+	}
+	return out
+}
+
+// thinkingBudget fits a mapped budget to maxTokens, which Bedrock needs
+// above the budget. With no client value, maxTokens becomes the budget
+// plus headroom. A client value at or below the budget lowers the budget
+// to that value minus 1, or is a 400 when that is under the minimum.
+func thinkingBudget(cr *converseRequest, req *openAIRequest, budget int32) (int32, error) {
 	if req.MaxTokens == nil && req.MaxCompletionTokens == nil {
 		if cr.InferenceConfig == nil {
 			cr.InferenceConfig = &types.InferenceConfiguration{}
 		}
 		cr.InferenceConfig.MaxTokens = aws.Int32(budget + budgetHeadroom)
+		return budget, nil
 	}
-	return "thinking", map[string]any{"type": "enabled", "budget_tokens": budget}
+	maxTokens := *cr.InferenceConfig.MaxTokens // set by inferenceConfig
+	if maxTokens > budget {
+		return budget, nil
+	}
+	if maxTokens-1 >= minThinkingBudget {
+		return maxTokens - 1, nil
+	}
+	name := "max_tokens"
+	if req.MaxCompletionTokens != nil {
+		name = "max_completion_tokens"
+	}
+	return 0, badRequest(fmt.Sprintf("%s %d leaves no room for a thinking budget of %d or more (the reasoning_effort budget is %d); raise %s above %d",
+		name, maxTokens, minThinkingBudget, budget, name, minThinkingBudget))
 }
 
 func optional(s string) *string {

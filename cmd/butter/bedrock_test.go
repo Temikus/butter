@@ -222,8 +222,8 @@ func TestBedrockStartupFailures(t *testing.T) {
 func TestBedrockProviderLevelOldKeys(t *testing.T) {
 	bedrockEnv(t)
 	for key, want := range map[string]string{
-		"aws_region_name: us-west-2":     `"aws_region_name" is not supported at provider level, use "region"`,
-		"additional_drop_params: []":     `"additional_drop_params" is not supported at provider level, use "drop_params"`,
+		"aws_region_name: us-west-2":      `"aws_region_name" is not supported at provider level, use "region"`,
+		"additional_drop_params: []":      `"additional_drop_params" is not supported at provider level, use "drop_params"`,
 		"model_id: us.amazon.nova-2-lite": `"model_id" is not supported at provider level, use "inference_profile" on an alias`,
 	} {
 		t.Run(key, func(t *testing.T) {
@@ -532,6 +532,113 @@ routing:
 	}
 }
 
+// With its own timeout and one SDK attempt, a stalled Bedrock call fails
+// at the Bedrock timeout, not the shared client's, and retry_on retries it
+// once: two calls, not the SDK's three per dispatch.
+func TestBedrockTimeoutAndMaxAttempts(t *testing.T) {
+	s := bedrockEnv(t)
+	s.SetHandler(func(bedrocktest.Call) bedrocktest.Reply {
+		return bedrocktest.Reply{Body: []byte(`{"output":`), Stall: true}
+	})
+	cfg, err := config.Load(writeFile(t, "config.yaml", []byte(`
+providers:
+  bedrock:
+    region: us-east-1
+    timeout: 200ms
+    max_attempts: 1
+    models:
+      claude: {id: us.anthropic.claude-sonnet-5-5}
+routing:
+  default_provider: bedrock
+  failover:
+    enabled: true
+    max_retries: 1
+    retry_on: [504]
+    backoff: {initial: 1ms, max: 1ms}
+`)))
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	registry := provider.NewRegistry()
+	// The shared client would wait a minute.
+	if _, err := registerProviders(registry, cfg.Providers, provider.NewHTTPClient(time.Minute), slog.New(slog.DiscardHandler)); err != nil {
+		t.Fatalf("registerProviders: %v", err)
+	}
+	engine := proxy.NewEngine(registry, cfg, slog.New(slog.DiscardHandler), nil)
+	start := time.Now()
+	_, err = engine.Dispatch(context.Background(), []byte(`{"model":"claude","messages":[{"role":"user","content":"hi"}]}`))
+	elapsed := time.Since(start)
+	var pe *provider.ProviderError
+	if !errors.As(err, &pe) || pe.StatusCode != http.StatusGatewayTimeout {
+		t.Errorf("error = %v, want a 504 ProviderError", err)
+	}
+	if n := len(s.Calls()); n != 2 {
+		t.Errorf("mock saw %d calls, want 2 (one SDK attempt, one retry_on retry)", n)
+	}
+	if elapsed > 10*time.Second {
+		t.Errorf("took %v: the Bedrock timeout did not apply", elapsed)
+	}
+}
+
+func TestBedrockClientKeyErrors(t *testing.T) {
+	bedrockEnv(t)
+	for name, yaml := range map[string]string{
+		`"max_attempts" must be 1 or more`:      "max_attempts: 0",
+		`"timeout" must not be negative`:        "timeout: -1s",
+		`thinking_budgets: low is 100`:          "thinking_budgets: {low: 100}",
+		`thinking_budgets: "extreme" is not on`: "thinking_budgets: {extreme: 2000}",
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := loadProviders(t, `
+  bedrock:
+    region: us-east-1
+    `+yaml+`
+`)
+			if err == nil || !strings.Contains(err.Error(), `"bedrock"`) || !strings.Contains(err.Error(), name) {
+				t.Fatalf("error = %v, want it to name the provider and contain %q", err, name)
+			}
+		})
+	}
+}
+
+// Bedrock-only provider keys are a startup error on any other entry.
+func TestBedrockOnlyProviderKeysElsewhere(t *testing.T) {
+	for _, key := range []string{"timeout: 1s", "max_attempts: 2", "thinking_budgets: {low: 2000}"} {
+		t.Run(key, func(t *testing.T) {
+			_, err := loadProviders(t, `
+  openai:
+    keys: [{key: test}]
+    `+key+`
+`)
+			name, _, _ := strings.Cut(key, ":")
+			if err == nil || !strings.Contains(err.Error(), `"openai"`) || !strings.Contains(err.Error(), `"`+name+`" is not supported`) {
+				t.Fatalf("error = %v, want it to name the provider and %q", err, name)
+			}
+		})
+	}
+}
+
+// One startup Info line per alias that sends forced tool choices as auto.
+func TestBedrockForcedToolChoiceLog(t *testing.T) {
+	bedrockEnv(t)
+	var logOut strings.Builder
+	if _, err := loadProvidersLog(t, `
+  bedrock:
+    region: us-east-1
+    models:
+      sonnet: {id: us.anthropic.claude-sonnet-5-5, forced_tool_choice: auto}
+      haiku: {id: us.anthropic.claude-haiku-4-5-20251001-v1:0, forced_tool_choice: native}
+`, &logOut); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(logOut.String(), "forced_tool_choice"); got != 1 {
+		t.Errorf("forced_tool_choice log lines = %d, want 1:\n%s", got, logOut.String())
+	}
+	if !strings.Contains(logOut.String(), `level=INFO`) || !strings.Contains(logOut.String(), `model \"sonnet\"`) {
+		t.Errorf("log = %s", logOut.String())
+	}
+}
+
 func TestVertexRejectsBedrockAliasKeys(t *testing.T) {
 	ts := newTokenServer(t)
 	sa := writeFile(t, "sa.json", testSA(t, ts.URL))
@@ -543,6 +650,8 @@ func TestVertexRejectsBedrockAliasKeys(t *testing.T) {
 		"cache_control_mode":             "soft",
 		"structured_output":              "native",
 		"cache_control_injection_points": "[{location: tool_config}]",
+		"forced_tool_choice":             "auto",
+		"request_injection_points":       "true",
 	} {
 		t.Run(key, func(t *testing.T) {
 			_, err := loadProviders(t, `
@@ -569,6 +678,9 @@ func TestVertexRejectsBedrockProviderKeys(t *testing.T) {
 		"model_id":               "p",
 		"aws_region_name":        "us-east-1",
 		"additional_drop_params": "[]",
+		"timeout":                "1s",
+		"max_attempts":           "2",
+		"thinking_budgets":       "{low: 2000}",
 	} {
 		t.Run(key, func(t *testing.T) {
 			_, err := loadProviders(t, `

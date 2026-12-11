@@ -326,6 +326,9 @@ func registerOthers(registry *provider.Registry, providers map[string]config.Pro
 		if fixedNameProviders[typ] && name != typ {
 			return fmt.Errorf("provider %q: type %q must be named %q", name, typ, typ)
 		}
+		if key := bedrockOnlyProviderKey(provCfg); key != "" && typ != "bedrock" && typ != "vertex" {
+			return fmt.Errorf("provider %q: %q is not supported", name, key) // vertex: newVertexProvider
+		}
 		switch typ {
 		case "openrouter":
 			registry.Register(openrouter.New(provCfg.BaseURL, httpClient))
@@ -396,8 +399,8 @@ func newVertexProvider(name string, provCfg config.ProviderConfig, httpClient *h
 	if len(provCfg.Keys) > 0 {
 		return nil, fmt.Errorf("vertex provider %q: keys are not supported; the service-account credential authenticates", name)
 	}
-	if provCfg.CacheControlMode != "" {
-		return nil, fmt.Errorf("vertex provider %q: %q is not supported", name, "cache_control_mode")
+	if key := bedrockOnlyProviderKey(provCfg); key != "" {
+		return nil, fmt.Errorf("vertex provider %q: %q is not supported", name, key)
 	}
 	if old := provCfg.DeprecatedKeysSet(); len(old) > 0 {
 		return nil, fmt.Errorf("vertex provider %q: %q is not supported", name, old[0].Old)
@@ -416,6 +419,8 @@ func newVertexProvider(name string, provCfg config.ProviderConfig, httpClient *h
 			{"cache_control_mode", m.CacheControlMode != ""},
 			{"structured_output", m.StructuredOutput != ""},
 			{"cache_control_injection_points", m.CacheControlInjectionPoints != nil},
+			{"forced_tool_choice", m.ForcedToolChoice != ""},
+			{"request_injection_points", m.RequestInjectionPoints},
 		} {
 			if f.set {
 				return nil, fmt.Errorf("vertex provider %q: model %q: %q is not supported", name, alias, f.key)
@@ -460,54 +465,20 @@ func newBedrockProvider(name string, provCfg config.ProviderConfig, httpClient *
 	if err := checkBedrockProviderKeys(provCfg); err != nil {
 		return nil, fmt.Errorf("bedrock provider %q: %w", name, err)
 	}
-	models := make(map[string]bedrock.ModelConfig, len(provCfg.Models))
 	aliases := make([]string, 0, len(provCfg.Models))
 	for alias := range provCfg.Models {
 		aliases = append(aliases, alias)
 	}
 	slices.Sort(aliases) // stable warning order
+	models := make(map[string]bedrock.ModelConfig, len(aliases))
 	for _, alias := range aliases {
-		m := provCfg.Models[alias]
-		if m.SafetySettings != nil || m.SafetySettingsMode != "" {
-			key := "safety_settings"
-			if m.SafetySettings == nil {
-				key = "safety_settings_mode"
-			}
-			return nil, fmt.Errorf("bedrock provider %q: model %q: %q is not supported", name, alias, key)
-		}
-		used, err := m.UseDeprecatedKeys()
+		mc, err := bedrockModelConfig(name, alias, provCfg.Models[alias], logger)
 		if err != nil {
-			return nil, fmt.Errorf("bedrock provider %q: model %q: %w", name, alias, err)
+			return nil, err
 		}
-		for _, k := range used {
-			logger.Warn(fmt.Sprintf("provider %q model %q: %q is deprecated, use %q", name, alias, k.Old, k.New))
-		}
-		points, err := injectionPoints(m.CacheControlInjectionPoints)
-		if err != nil {
-			return nil, fmt.Errorf("bedrock provider %q: model %q: %w", name, alias, err)
-		}
-		models[alias] = bedrock.ModelConfig{
-			ID:                          m.ID,
-			InferenceProfile:            m.InferenceProfile,
-			Region:                      m.Region,
-			DropParams:                  m.DropParams,
-			CacheControlMode:            m.CacheControlMode,
-			StructuredOutput:            m.StructuredOutput,
-			CacheControlInjectionPoints: points,
-		}
+		models[alias] = mc
 	}
-
-	opts := []func(*awsconfig.LoadOptions) error{
-		awsconfig.WithHTTPClient(httpClient),
-		awsconfig.WithLogger(sdkLogger(logger, name)),
-	}
-	if provCfg.Region != "" {
-		opts = append(opts, awsconfig.WithRegion(provCfg.Region))
-	}
-	if provCfg.AWSProfile != "" {
-		opts = append(opts, awsconfig.WithSharedConfigProfile(provCfg.AWSProfile))
-	}
-	awsCfg, err := awsconfig.LoadDefaultConfig(context.Background(), opts...)
+	awsCfg, err := awsconfig.LoadDefaultConfig(context.Background(), bedrockAWSOptions(name, provCfg, httpClient, logger)...)
 	if err != nil {
 		return nil, fmt.Errorf("provider %q: loading AWS config: %w", name, err)
 	}
@@ -519,6 +490,7 @@ func newBedrockProvider(name string, provCfg config.ProviderConfig, httpClient *
 		DropParams:          provCfg.DropParams,
 		AllowUnlistedModels: provCfg.AllowUnlistedModels,
 		CacheControlMode:    provCfg.CacheControlMode,
+		ThinkingBudgets:     provCfg.ThinkingBudgets,
 		Warn: func(alias, msg string) {
 			logger.Warn(fmt.Sprintf("provider %q model %q: %s", name, alias, msg))
 		},
@@ -526,7 +498,83 @@ func newBedrockProvider(name string, provCfg config.ProviderConfig, httpClient *
 	if err != nil {
 		return nil, fmt.Errorf("bedrock provider %q: %w", name, err)
 	}
+	for _, alias := range aliases {
+		if provCfg.Models[alias].ForcedToolChoice == "auto" {
+			logger.Info(fmt.Sprintf(`provider %q model %q: forced_tool_choice "auto": a tool_choice of required or a named function is sent as auto`, name, alias))
+		}
+	}
 	return p, nil
+}
+
+// bedrockModelConfig maps one alias, logging a warning per deprecated key.
+func bedrockModelConfig(name, alias string, m config.ModelConfig, logger *slog.Logger) (bedrock.ModelConfig, error) {
+	if m.SafetySettings != nil || m.SafetySettingsMode != "" {
+		key := "safety_settings"
+		if m.SafetySettings == nil {
+			key = "safety_settings_mode"
+		}
+		return bedrock.ModelConfig{}, fmt.Errorf("bedrock provider %q: model %q: %q is not supported", name, alias, key)
+	}
+	used, err := m.UseDeprecatedKeys()
+	if err != nil {
+		return bedrock.ModelConfig{}, fmt.Errorf("bedrock provider %q: model %q: %w", name, alias, err)
+	}
+	for _, k := range used {
+		logger.Warn(fmt.Sprintf("provider %q model %q: %q is deprecated, use %q", name, alias, k.Old, k.New))
+	}
+	points, err := injectionPoints(m.CacheControlInjectionPoints)
+	if err != nil {
+		return bedrock.ModelConfig{}, fmt.Errorf("bedrock provider %q: model %q: %w", name, alias, err)
+	}
+	return bedrock.ModelConfig{
+		ID:                          m.ID,
+		InferenceProfile:            m.InferenceProfile,
+		Region:                      m.Region,
+		DropParams:                  m.DropParams,
+		CacheControlMode:            m.CacheControlMode,
+		StructuredOutput:            m.StructuredOutput,
+		CacheControlInjectionPoints: points,
+		ForcedToolChoice:            m.ForcedToolChoice,
+		RequestInjectionPoints:      m.RequestInjectionPoints,
+	}, nil
+}
+
+// bedrockAWSOptions builds the SDK load options. A provider timeout gives
+// Bedrock its own client in place of the shared one.
+func bedrockAWSOptions(name string, provCfg config.ProviderConfig, httpClient *http.Client, logger *slog.Logger) []func(*awsconfig.LoadOptions) error {
+	if provCfg.Timeout > 0 {
+		httpClient = provider.NewHTTPClient(provCfg.Timeout)
+	}
+	opts := []func(*awsconfig.LoadOptions) error{
+		awsconfig.WithHTTPClient(httpClient),
+		awsconfig.WithLogger(sdkLogger(logger, name)),
+	}
+	if provCfg.MaxAttempts != nil {
+		opts = append(opts, awsconfig.WithRetryMaxAttempts(*provCfg.MaxAttempts))
+	}
+	if provCfg.Region != "" {
+		opts = append(opts, awsconfig.WithRegion(provCfg.Region))
+	}
+	if provCfg.AWSProfile != "" {
+		opts = append(opts, awsconfig.WithSharedConfigProfile(provCfg.AWSProfile))
+	}
+	return opts
+}
+
+// bedrockOnlyProviderKey returns the first Bedrock-only provider key set,
+// or "".
+func bedrockOnlyProviderKey(provCfg config.ProviderConfig) string {
+	switch {
+	case provCfg.CacheControlMode != "":
+		return "cache_control_mode"
+	case provCfg.Timeout != 0:
+		return "timeout"
+	case provCfg.MaxAttempts != nil:
+		return "max_attempts"
+	case provCfg.ThinkingBudgets != nil:
+		return "thinking_budgets"
+	}
+	return ""
 }
 
 // sdkLogger sends AWS SDK log lines to slog instead of stderr: SDK
@@ -565,6 +613,12 @@ func checkBedrockProviderKeys(provCfg config.ProviderConfig) error {
 		if f.set {
 			return fmt.Errorf("%q is not supported", f.key)
 		}
+	}
+	if provCfg.Timeout < 0 {
+		return fmt.Errorf("%q must not be negative", "timeout")
+	}
+	if provCfg.MaxAttempts != nil && *provCfg.MaxAttempts < 1 {
+		return fmt.Errorf("%q must be 1 or more, not %d", "max_attempts", *provCfg.MaxAttempts)
 	}
 	return nil
 }

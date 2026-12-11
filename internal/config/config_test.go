@@ -738,3 +738,37 @@ providers:
 		t.Errorf("points = %#v, want %#v", m.CacheControlInjectionPoints, want)
 	}
 }
+
+func TestBedrockClientAndToolFields(t *testing.T) {
+	path := writeTestConfig(t, `
+providers:
+  bedrock:
+    timeout: 200ms
+    max_attempts: 1
+    thinking_budgets: {low: 2000, max: 32000}
+    models:
+      sonnet:
+        id: us.anthropic.claude-sonnet-5-5
+        forced_tool_choice: auto
+        request_injection_points: true
+      nova:
+        id: amazon.nova-2-lite-v1:0
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	b := cfg.Providers["bedrock"]
+	if b.Timeout != 200*time.Millisecond || b.MaxAttempts == nil || *b.MaxAttempts != 1 {
+		t.Errorf("timeout %v, max_attempts %v", b.Timeout, b.MaxAttempts)
+	}
+	if !reflect.DeepEqual(b.ThinkingBudgets, map[string]int{"low": 2000, "max": 32000}) {
+		t.Errorf("thinking_budgets = %v", b.ThinkingBudgets)
+	}
+	if m := b.Models["sonnet"]; m.ForcedToolChoice != "auto" || !m.RequestInjectionPoints {
+		t.Errorf("sonnet = %+v", m)
+	}
+	if m := b.Models["nova"]; m.ForcedToolChoice != "" || m.RequestInjectionPoints {
+		t.Errorf("nova = %+v", m)
+	}
+}

@@ -17,7 +17,7 @@
   "include_usage": false,
   "converse": {
     "outputConfig": {"effort": "high"},
-    "additionalModelRequestFields": {"thinking": {"type": "enabled", "budget_tokens": 2048}},
+    "additionalModelRequestFields": {"thinking": {"type": "adaptive", "display": "summarized"}},
     "messages": [
       {"role": "user", "content": [{"text": "Why is the sky blue?"}]},
       {"role": "assistant", "content": [

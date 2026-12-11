@@ -158,6 +158,15 @@ type ProviderConfig struct {
 	AllowUnlistedModels bool                   `yaml:"allow_unlisted_models,omitempty"`
 	CacheControlMode    string                 `yaml:"cache_control_mode,omitempty"` // Bedrock: "soft" (default) | "strict"
 
+	// Bedrock only. Timeout, when set, gives Bedrock its own HTTP client
+	// with this idle timeout in place of server.write_timeout's. MaxAttempts
+	// is the AWS SDK's attempts per call (default 3), each of which
+	// retry_on may repeat. ThinkingBudgets overrides budget_tokens per
+	// reasoning_effort level for Claude older than 4.6.
+	Timeout         time.Duration  `yaml:"timeout,omitempty"`
+	MaxAttempts     *int           `yaml:"max_attempts,omitempty"`
+	ThinkingBudgets map[string]int `yaml:"thinking_budgets,omitempty"`
+
 	// Old Bedrock alias key names, parsed only to reject them here.
 	DeprecatedModelID    string   `yaml:"model_id,omitempty"`
 	DeprecatedRegion     string   `yaml:"aws_region_name,omitempty"`
@@ -197,6 +206,11 @@ type ModelConfig struct {
 	CacheControlMode            string                `yaml:"cache_control_mode,omitempty"`
 	StructuredOutput            string                `yaml:"structured_output,omitempty"`
 	CacheControlInjectionPoints []CacheInjectionPoint `yaml:"cache_control_injection_points,omitempty"`
+	// ForcedToolChoice ("native" | "auto") sends a forced tool_choice as
+	// Converse auto. RequestInjectionPoints lets a request body's
+	// cache_control_injection_points replace the alias's.
+	ForcedToolChoice       string `yaml:"forced_tool_choice,omitempty"`
+	RequestInjectionPoints bool   `yaml:"request_injection_points,omitempty"`
 
 	// Deprecated Bedrock key names; UseDeprecatedKeys moves them to the
 	// fields above.
