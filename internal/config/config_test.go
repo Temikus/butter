@@ -665,3 +665,76 @@ func TestDeprecatedKeysSet(t *testing.T) {
 		t.Errorf("DeprecatedKeysSet = %q", got)
 	}
 }
+
+func TestProviderDeprecatedKeys(t *testing.T) {
+	path := writeTestConfig(t, `
+providers:
+  bedrock:
+    model_id: p
+    aws_region_name: us-west-2
+    additional_drop_params: []
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	b := cfg.Providers["bedrock"]
+	want := []DeprecatedKey{
+		{Old: "model_id", New: "inference_profile"},
+		{Old: "aws_region_name", New: "region"},
+		{Old: "additional_drop_params", New: "drop_params"},
+	}
+	if got := b.DeprecatedKeysSet(); !reflect.DeepEqual(got, want) {
+		t.Errorf("DeprecatedKeysSet = %v, want %v", got, want)
+	}
+	if b.Region != "" {
+		t.Errorf("aws_region_name moved to region: %q", b.Region)
+	}
+	var none ProviderConfig
+	if got := none.DeprecatedKeysSet(); got != nil {
+		t.Errorf("no old keys: %v", got)
+	}
+}
+
+func TestBedrockCacheFields(t *testing.T) {
+	path := writeTestConfig(t, `
+providers:
+  bedrock:
+    cache_control_mode: strict
+    models:
+      nova-2-lite:
+        id: amazon.nova-2-lite-v1:0
+        cache_control_mode: soft
+        structured_output: tool
+        cache_control_injection_points:
+          - location: message
+            role: system
+          - location: message
+            index: -1
+            control: {type: ephemeral, ttl: 1h}
+          - location: message
+            index: "1"
+          - location: tool_config
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	b := cfg.Providers["bedrock"]
+	if b.CacheControlMode != "strict" {
+		t.Errorf("provider cache_control_mode = %q", b.CacheControlMode)
+	}
+	m := b.Models["nova-2-lite"]
+	if m.CacheControlMode != "soft" || m.StructuredOutput != "tool" {
+		t.Errorf("alias fields = %+v", m)
+	}
+	want := []CacheInjectionPoint{
+		{Location: "message", Role: "system"},
+		{Location: "message", Index: -1, Control: &CacheControl{Type: "ephemeral", TTL: "1h"}},
+		{Location: "message", Index: "1"}, // kept as written; startup rejects it
+		{Location: "tool_config"},
+	}
+	if !reflect.DeepEqual(m.CacheControlInjectionPoints, want) {
+		t.Errorf("points = %#v, want %#v", m.CacheControlInjectionPoints, want)
+	}
+}

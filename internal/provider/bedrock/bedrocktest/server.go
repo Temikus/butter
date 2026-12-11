@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/smithy-go/eventstream"
@@ -53,7 +54,14 @@ type Reply struct {
 	Body   []byte
 	// Events, when non-nil, replaces Body with an event-stream body.
 	Events []StreamEvent
+	// Stall, when set, sends the headers and Body (or Events), then holds
+	// the response open until the client leaves or StallLimit passes.
+	Stall bool
 }
+
+// StallLimit ends a stalled reply that no client timeout ended, so a test
+// that should have timed out fails instead of hanging.
+const StallLimit = 10 * time.Second
 
 // StreamEvent is one event-stream message.
 type StreamEvent struct {
@@ -140,6 +148,15 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		rep = h(c)
 	}
 	write(w, rep)
+	if rep.Stall {
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		select {
+		case <-r.Context().Done():
+		case <-time.After(StallLimit):
+		}
+	}
 }
 
 // parsePath reads /model/{modelId}/<op>. The SDK escapes "/" and ":" in

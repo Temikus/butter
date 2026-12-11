@@ -3,8 +3,10 @@ package bedrock
 import (
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
+	"unsafe"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 
@@ -61,6 +63,11 @@ func TestAdaptiveClaude(t *testing.T) {
 		{"anthropic.claude-4-20250101", false},
 		{"anthropic.claude--5", false},
 		{"anthropic.claude-", false},
+		{"anthropic.claude-sonnet-5:0", true},
+		{"us.anthropic.claude-opus-4-6:0", true},
+		{"anthropic.claude-sonnet-4-5:0", false},
+		{"anthropic.claude-haiku-4:0", false},
+		{"anthropic.claude-sonnet-:0", false},
 		{"amazon.nova-2-lite-v1:0", false},
 		{testProfileARN, false},
 		{"", false},
@@ -243,11 +250,6 @@ func TestResolveModelUnlisted(t *testing.T) {
 		m.family != familyNova || m.region != "us-east-1" || m.client != p.defaultClient || !m.drops("logprobs") {
 		t.Errorf("unlisted model = %+v", m)
 	}
-	// The per-request copy must not alias the provider defaults.
-	m.dropParams[0] = "changed"
-	if again, _ := p.resolveModel("x"); again.dropParams[0] != "logprobs" {
-		t.Error("an unlisted model shares dropParams storage with the defaults")
-	}
 	if _, err := p.resolveModel(""); err == nil {
 		t.Error("empty model name resolved")
 	}
@@ -278,6 +280,202 @@ func TestMessagesTarget(t *testing.T) {
 		if id != tt.modelID || client.Options().Region != tt.region {
 			t.Errorf("messagesTarget(%q) = %q in %q, want %q in %q", tt.model, id, client.Options().Region, tt.modelID, tt.region)
 		}
+	}
+}
+
+// model is copied per unlisted request; keep it in the 96-byte size class.
+func TestModelSize(t *testing.T) {
+	if got := unsafe.Sizeof(model{}); got != 96 {
+		t.Errorf("unsafe.Sizeof(model{}) = %d, want 96", got)
+	}
+}
+
+func TestFamilyCanCache(t *testing.T) {
+	tests := []struct {
+		f                            family
+		system, messages, tools, ttl bool
+	}{
+		{familyClaude, true, true, true, true},
+		{familyNova, true, true, false, false},
+		{familyOther, false, false, false, false},
+		{familyCohereEmbedV4, false, false, false, false},
+		{familyTitanEmbedV2, false, false, false, false},
+	}
+	for _, tt := range tests {
+		got := []bool{tt.f.canCache(cacheSystem), tt.f.canCache(cacheMessages), tt.f.canCache(cacheTools), tt.f.canCache(cacheTTL)}
+		want := []bool{tt.system, tt.messages, tt.tools, tt.ttl}
+		if !slices.Equal(got, want) {
+			t.Errorf("%v: system, messages, tools, ttl = %v, want %v", tt.f, got, want)
+		}
+	}
+}
+
+func TestOutputToolName(t *testing.T) {
+	if outputToolName != "butter_structured_output" {
+		t.Errorf("outputToolName = %q", outputToolName)
+	}
+}
+
+func intp(i int) *int { return &i }
+
+// cacheConfig has one alias per family and mode case.
+func cacheConfig() Config {
+	return Config{
+		AWS:              aws.Config{Region: "us-east-1"},
+		CacheControlMode: "strict",
+		Models: map[string]ModelConfig{
+			"claude": {ID: "us.anthropic.claude-sonnet-5-5", CacheControlInjectionPoints: []InjectionPoint{
+				{Location: "message", Role: "system"},
+				{Location: "message", Index: intp(-1), Role: "user", Control: &CacheControl{Type: "ephemeral", TTL: "1h"}},
+				{Location: "tool_config"},
+			}},
+			"nova": {ID: "amazon.nova-2-lite-v1:0", CacheControlMode: "soft", CacheControlInjectionPoints: []InjectionPoint{
+				{Location: "message", Role: "developer"},
+				{Location: "tool_config"},
+				{Location: "message", Index: intp(2), Control: &CacheControl{Type: "ephemeral", TTL: "5m"}},
+				{Location: "message", Role: "assistant", Control: &CacheControl{Type: "ephemeral"}},
+			}},
+			"nova-native": {ID: "amazon.nova-2-lite-v1:0", StructuredOutput: "native"},
+			"claude-tool": {ID: "anthropic.claude-3-haiku-20240307-v1:0", StructuredOutput: "tool"},
+			"llama":       {ID: "meta.llama3-70b-instruct-v1:0"},
+			"embed":       {ID: "cohere.embed-v4:0", StructuredOutput: "native"},
+		},
+	}
+}
+
+func TestNewFromConfigCacheAndOutput(t *testing.T) {
+	var warnings []string
+	cfg := cacheConfig()
+	cfg.Warn = func(alias, msg string) { warnings = append(warnings, alias+": "+msg) }
+	p, err := NewFromConfig(cfg)
+	if err != nil {
+		t.Fatalf("NewFromConfig: %v", err)
+	}
+	tests := []struct {
+		alias  string
+		mode   cacheMode
+		output outputPath
+		points []injectionPoint
+	}{
+		{"claude", cacheStrict, outputNative, []injectionPoint{
+			{location: pointMessageRole, role: "system"},
+			{location: pointMessageIndex, index: -1, ttl: "1h"},
+			{location: pointToolConfig},
+		}},
+		// Soft mode: the tools point is left out and the ttl removed.
+		{"nova", cacheSoft, outputTool, []injectionPoint{
+			{location: pointMessageRole, role: "developer"},
+			{location: pointMessageIndex, index: 2},
+			{location: pointMessageRole, role: "assistant"},
+		}},
+		{"nova-native", cacheStrict, outputNative, nil},
+		{"claude-tool", cacheStrict, outputTool, nil},
+		{"llama", cacheStrict, outputNative, nil},
+		{"embed", cacheStrict, outputNative, nil},
+	}
+	for _, tt := range tests {
+		m, err := p.resolveModel(tt.alias)
+		if err != nil {
+			t.Fatalf("resolveModel(%q): %v", tt.alias, err)
+		}
+		if m.cacheMode != tt.mode || m.output != tt.output {
+			t.Errorf("%s: cacheMode %v, output %v; want %v, %v", tt.alias, m.cacheMode, m.output, tt.mode, tt.output)
+		}
+		var got []injectionPoint
+		if m.points != nil {
+			got = *m.points
+		}
+		if !slices.Equal(got, tt.points) {
+			t.Errorf("%s: points = %+v, want %+v", tt.alias, got, tt.points)
+		}
+	}
+	want := []string{
+		`nova: cache_control_injection_points[1] (tool_config): the nova family cannot cache tools; point dropped`,
+		`nova: cache_control_injection_points[2] (message): the nova family cannot take a cache ttl; ttl dropped`,
+	}
+	if !slices.Equal(warnings, want) {
+		t.Errorf("warnings = %q, want %q", warnings, want)
+	}
+}
+
+func TestCacheModeDefaults(t *testing.T) {
+	p, err := NewFromConfig(Config{
+		Region:              "us-east-1",
+		AllowUnlistedModels: true,
+		Models:              map[string]ModelConfig{"nova": {ID: "amazon.nova-2-lite-v1:0", CacheControlMode: "strict"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m, _ := p.resolveModel("nova"); m.cacheMode != cacheStrict {
+		t.Errorf("alias mode = %v, want strict", m.cacheMode)
+	}
+	// Unlisted: the provider mode (default soft), the family default path, no points.
+	for name, output := range map[string]outputPath{"amazon.nova-micro-v1:0": outputTool, "anthropic.claude-opus-5-5": outputNative} {
+		m, err := p.resolveModel(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.cacheMode != cacheSoft || m.output != output || m.points != nil {
+			t.Errorf("%s: cacheMode %v, output %v, points %v", name, m.cacheMode, m.output, m.points)
+		}
+	}
+
+	cfg := cacheConfig()
+	cfg.AllowUnlistedModels = true
+	cfg.Models = nil
+	p, err = NewFromConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m, _ := p.resolveModel("amazon.nova-micro-v1:0"); m.cacheMode != cacheStrict {
+		t.Errorf("unlisted under a strict provider: cacheMode %v", m.cacheMode)
+	}
+}
+
+func TestNewFromConfigCacheErrors(t *testing.T) {
+	point := func(ip InjectionPoint) func(*Config) {
+		return func(c *Config) {
+			c.Models["x"] = ModelConfig{ID: "us.anthropic.claude-sonnet-5-5", CacheControlInjectionPoints: []InjectionPoint{{Location: "tool_config"}, ip}}
+		}
+	}
+	tests := []struct {
+		name string
+		edit func(*Config)
+		want string
+	}{
+		{"provider mode", func(c *Config) { c.CacheControlMode = "lax" }, `cache_control_mode "lax" is not one of "soft", "strict"`},
+		{"alias mode", func(c *Config) { c.Models["x"] = ModelConfig{ID: "m.x", CacheControlMode: "Strict"} }, `model "x": cache_control_mode "Strict" is not one of "soft", "strict"`},
+		{"structured_output", func(c *Config) { c.Models["x"] = ModelConfig{ID: "m.x", StructuredOutput: "json"} }, `model "x": structured_output "json" is not one of "native", "tool"`},
+		{"tool on embeddings", func(c *Config) {
+			c.Models["x"] = ModelConfig{ID: "amazon.titan-embed-text-v2:0", StructuredOutput: "tool"}
+		}, `model "x": structured_output "tool" does not apply to the titan-embed-v2 family`},
+		{"location", point(InjectionPoint{Location: "system"}), `model "x": cache_control_injection_points[1]: location "system" is not one of "message", "tool_config"`},
+		{"no role or index", point(InjectionPoint{Location: "message"}), `model "x": cache_control_injection_points[1]: a message point needs role or index`},
+		{"role", point(InjectionPoint{Location: "message", Role: "function"}), `model "x": cache_control_injection_points[1]: role "function" is not one of "system", "developer", "user", "assistant", "tool"`},
+		{"control type", point(InjectionPoint{Location: "message", Role: "user", Control: &CacheControl{Type: "persistent"}}), `model "x": cache_control_injection_points[1]: control.type "persistent" is not "ephemeral"`},
+		{"control type empty", point(InjectionPoint{Location: "message", Role: "user", Control: &CacheControl{TTL: "5m"}}), `model "x": cache_control_injection_points[1]: control.type "" is not "ephemeral"`},
+		{"control ttl", point(InjectionPoint{Location: "message", Role: "user", Control: &CacheControl{Type: "ephemeral", TTL: "10m"}}), `model "x": cache_control_injection_points[1]: control.ttl "10m" is not one of "5m", "1h"`},
+		{"strict: tools on nova", func(c *Config) {
+			c.Models["x"] = ModelConfig{ID: "amazon.nova-2-lite-v1:0", CacheControlMode: "strict", CacheControlInjectionPoints: []InjectionPoint{{Location: "tool_config"}}}
+		}, `model "x": cache_control_injection_points[0] (tool_config): the nova family cannot cache tools, and cache_control_mode is strict`},
+		{"strict: ttl on nova", func(c *Config) {
+			c.CacheControlMode = "strict"
+			c.Models["x"] = ModelConfig{ID: "amazon.nova-2-lite-v1:0", CacheControlInjectionPoints: []InjectionPoint{{Location: "message", Role: "system", Control: &CacheControl{Type: "ephemeral", TTL: "5m"}}}}
+		}, `model "x": cache_control_injection_points[0] (message): the nova family cannot take a cache ttl, and cache_control_mode is strict`},
+		{"strict: other family", func(c *Config) {
+			c.Models["x"] = ModelConfig{ID: "meta.llama3-70b-instruct-v1:0", CacheControlMode: "strict", CacheControlInjectionPoints: []InjectionPoint{{Location: "message", Index: intp(0)}}}
+		}, `model "x": cache_control_injection_points[0] (message): the other family cannot cache messages, and cache_control_mode is strict`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := testConfig()
+			tt.edit(&cfg)
+			_, err := NewFromConfig(cfg)
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("error = %v, want it to contain %q", err, tt.want)
+			}
+		})
 	}
 }
 

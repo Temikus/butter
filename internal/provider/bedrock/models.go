@@ -29,10 +29,16 @@ type Config struct {
 	// AllowUnlistedModels sends an unlisted chat or embeddings model name
 	// as the model ID, in the default region.
 	AllowUnlistedModels bool
+	// CacheControlMode is "soft" (default) or "strict": what to do with a
+	// cache marker the model family cannot take.
+	CacheControlMode string
+	// Warn, when set, receives one startup warning per soft-mode injection
+	// point (or ttl) that NewFromConfig leaves out.
+	Warn func(alias, msg string)
 }
 
-// ModelConfig is one client-facing alias. An empty Region and a nil
-// DropParams inherit the provider value; a set value replaces it.
+// ModelConfig is one client-facing alias. An empty Region, CacheControlMode
+// and a nil DropParams inherit the provider value; a set value replaces it.
 type ModelConfig struct {
 	// ID is the foundation model or system inference profile ID. It sets
 	// the model family, which picks the request and embeddings format.
@@ -41,10 +47,33 @@ type ModelConfig struct {
 	InferenceProfile string
 	Region           string
 	DropParams       []string
+	CacheControlMode string
+	// StructuredOutput is "native" or "tool"; empty means tool for Nova,
+	// native for every other family.
+	StructuredOutput            string
+	CacheControlInjectionPoints []InjectionPoint
 }
 
+// InjectionPoint is a cache marker butter adds to each chat request.
+type InjectionPoint struct {
+	Location string // "message" or "tool_config"
+	Role     string // message points: every message with this role
+	Index    *int   // message points: this position; wins over Role
+	Control  *CacheControl
+}
+
+// CacheControl is a cache marker; nil means {type: ephemeral}.
+type CacheControl struct {
+	Type string // "ephemeral"
+	TTL  string // "", "5m" or "1h"
+}
+
+// outputToolName is the forced tool that carries structured output when
+// the alias's path is outputTool. A client tool may not use the name.
+const outputToolName = "butter_structured_output"
+
 // family is what ID says about the request format a model takes.
-type family int
+type family uint8
 
 const (
 	familyOther family = iota
@@ -69,6 +98,171 @@ func (f family) String() string {
 		return "titan-embed-v2"
 	}
 	return "other"
+}
+
+func (f family) embeddings() bool {
+	return f == familyCohereEmbedV3 || f == familyCohereEmbedV4 || f == familyTitanEmbedV2
+}
+
+// defaultOutput is the structured output path when the alias sets none.
+// Nova has no native structured output.
+func (f family) defaultOutput() outputPath {
+	if f == familyNova {
+		return outputTool
+	}
+	return outputNative
+}
+
+// cacheSite is where a cache marker sits, or cacheTTL for its ttl.
+type cacheSite uint8
+
+const (
+	cacheSystem cacheSite = iota
+	cacheMessages
+	cacheTools
+	cacheTTL
+)
+
+func (s cacheSite) String() string {
+	switch s {
+	case cacheSystem:
+		return "system"
+	case cacheMessages:
+		return "messages"
+	case cacheTools:
+		return "tools"
+	}
+	return "ttl"
+}
+
+// canCache reports whether the family takes a cache marker at s. Source:
+// the AWS prompt caching page, "Supported models, Regions, and explicit
+// caching limits" (read 2026-12-11). Nova takes a 5-minute TTL only.
+func (f family) canCache(s cacheSite) bool {
+	switch f {
+	case familyClaude:
+		return true
+	case familyNova:
+		return s == cacheSystem || s == cacheMessages
+	}
+	return false
+}
+
+// cacheMode is what to do with a cache marker the family cannot take.
+type cacheMode uint8
+
+const (
+	cacheSoft   cacheMode = iota // drop the marker, or its ttl
+	cacheStrict                  // reject the request (or, for a point, the config)
+)
+
+func parseCacheMode(s string) (cacheMode, error) {
+	switch s {
+	case "", "soft":
+		return cacheSoft, nil
+	case "strict":
+		return cacheStrict, nil
+	}
+	return 0, fmt.Errorf(`cache_control_mode %q is not one of "soft", "strict"`, s)
+}
+
+// outputPath is how a json_schema response_format reaches the model.
+type outputPath uint8
+
+const (
+	outputNative outputPath = iota // outputConfig.textFormat
+	outputTool                     // forced tool named outputToolName
+)
+
+// pointLocation is where an injection point puts its marker.
+type pointLocation uint8
+
+const (
+	pointMessageIndex pointLocation = iota // the message at index
+	pointMessageRole                       // every message with role
+	pointToolConfig                        // the last tool
+)
+
+// injectionPoint is a checked InjectionPoint: the family can take it, and
+// its ttl when set, so the request path does no capability check.
+type injectionPoint struct {
+	location pointLocation
+	index    int    // pointMessageIndex; negative counts from the end
+	role     string // pointMessageRole
+	ttl      string // "", "5m" or "1h"
+}
+
+var pointRoles = []string{"system", "developer", "user", "assistant", "tool"}
+
+// checkPoint validates ip and returns where it sits.
+func checkPoint(ip InjectionPoint) (injectionPoint, cacheSite, error) {
+	var pt injectionPoint
+	if c := ip.Control; c != nil {
+		if c.Type != "ephemeral" {
+			return pt, 0, fmt.Errorf(`control.type %q is not "ephemeral"`, c.Type)
+		}
+		if c.TTL != "" && c.TTL != "5m" && c.TTL != "1h" {
+			return pt, 0, fmt.Errorf(`control.ttl %q is not one of "5m", "1h"`, c.TTL)
+		}
+		pt.ttl = c.TTL
+	}
+	switch ip.Location {
+	case "tool_config":
+		pt.location = pointToolConfig
+		return pt, cacheTools, nil
+	case "message":
+	default:
+		return pt, 0, fmt.Errorf(`location %q is not one of "message", "tool_config"`, ip.Location)
+	}
+	if ip.Role != "" && !slices.Contains(pointRoles, ip.Role) {
+		return pt, 0, fmt.Errorf(`role %q is not one of "system", "developer", "user", "assistant", "tool"`, ip.Role)
+	}
+	switch {
+	case ip.Index != nil:
+		// An index may land on a system message too; every family in the
+		// table caches system and messages alike.
+		pt.location, pt.index = pointMessageIndex, *ip.Index
+		return pt, cacheMessages, nil
+	case ip.Role == "":
+		return pt, 0, errors.New("a message point needs role or index")
+	case ip.Role == "system" || ip.Role == "developer":
+		pt.location, pt.role = pointMessageRole, ip.Role
+		return pt, cacheSystem, nil
+	}
+	pt.location, pt.role = pointMessageRole, ip.Role
+	return pt, cacheMessages, nil
+}
+
+// buildPoints checks the alias's points against its family. In soft mode a
+// point (or ttl) the family cannot take is left out, with a warning.
+func buildPoints(f family, mode cacheMode, points []InjectionPoint, warn func(string)) (*[]injectionPoint, error) {
+	var out []injectionPoint
+	for i, ip := range points {
+		pt, site, err := checkPoint(ip)
+		if err != nil {
+			return nil, fmt.Errorf("cache_control_injection_points[%d]: %w", i, err)
+		}
+		name := fmt.Sprintf("cache_control_injection_points[%d] (%s)", i, ip.Location)
+		if !f.canCache(site) {
+			if mode == cacheStrict {
+				return nil, fmt.Errorf("%s: the %v family cannot cache %v, and cache_control_mode is strict", name, f, site)
+			}
+			warn(fmt.Sprintf("%s: the %v family cannot cache %v; point dropped", name, f, site))
+			continue
+		}
+		if pt.ttl != "" && !f.canCache(cacheTTL) {
+			if mode == cacheStrict {
+				return nil, fmt.Errorf("%s: the %v family cannot take a cache ttl, and cache_control_mode is strict", name, f)
+			}
+			warn(fmt.Sprintf("%s: the %v family cannot take a cache ttl; ttl dropped", name, f))
+			pt.ttl = ""
+		}
+		out = append(out, pt)
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return &out, nil
 }
 
 // detectFamily reads a foundation model ID ("amazon.nova-2-lite-v1:0"), a
@@ -117,13 +311,11 @@ func isVendor(s string) bool {
 	return s == "anthropic" || s == "amazon" || s == "cohere"
 }
 
-// adaptiveClaude reports whether id names Claude 4.6 or later, which
-// takes adaptive thinking and an effort level; older Claude takes a
-// thinking budget. An ID it cannot read counts as older.
+// adaptiveClaude reports whether a Claude-family id names Claude 4.6 or
+// later, which takes adaptive thinking and an effort level; older Claude
+// takes a thinking budget. An ID it cannot read counts as older. The
+// caller checks the family.
 func adaptiveClaude(id string) bool {
-	if detectFamily(id) != familyClaude {
-		return false
-	}
 	_, name, _ := strings.Cut(id, "anthropic.claude-")
 	tokens := strings.Split(name, "-")
 	if len(tokens) < 2 || tokens[0] == "" || isDigit(tokens[0][0]) {
@@ -140,9 +332,10 @@ func adaptiveClaude(id string) bool {
 	return major > 4 || major == 4 && minor >= 6
 }
 
-// versionNumber reads a one- or two-digit version token. Dates and
-// suffixes such as "v1:0" are not versions.
+// versionNumber reads a one- or two-digit version token, with an optional
+// ":N" suffix ("5:0"). Dates and suffixes such as "v1:0" are not versions.
 func versionNumber(s string) (int, bool) {
+	s, _, _ = strings.Cut(s, ":")
 	if len(s) == 0 || len(s) > 2 || !isDigit(s[0]) || !isDigit(s[len(s)-1]) {
 		return 0, false
 	}
@@ -157,15 +350,23 @@ func isDigit(c byte) bool { return c >= '0' && c <= '9' }
 
 // model is a resolved alias. Listed models are built once in NewFromConfig
 // and shared; do not modify one.
+// Fields are ordered so the struct stays 96 bytes (TestModelSize).
 type model struct {
-	alias      string // client-facing name
-	modelID    string // sent as modelId: InferenceProfile, else ID
-	family     family
-	adaptive   bool // Claude 4.6 or later, read from ID (not the profile)
-	region     string
-	client     *bedrockruntime.Client // the region's shared client
+	alias   string // client-facing name
+	modelID string // sent as modelId: InferenceProfile, else ID
+	region  string
+	client  *bedrockruntime.Client // the region's shared client
+	// dropParams is shared with the provider defaults for unlisted names:
+	// never write to it.
 	dropParams []string
-	unlisted   bool // resolved under allow_unlisted_models
+	// points is nil when the alias has none (always for unlisted names).
+	// A pointer, not a slice, keeps the struct at 96 bytes.
+	points    *[]injectionPoint
+	family    family
+	cacheMode cacheMode
+	output    outputPath
+	adaptive  bool // Claude 4.6 or later, read from ID (not the profile)
+	unlisted  bool // resolved under allow_unlisted_models
 }
 
 // drops reports whether the alias lists param in drop_params.
@@ -187,8 +388,8 @@ func (p *Provider) resolveModel(name string) (*model, error) {
 	}
 	m := p.unlistedDefaults
 	m.alias, m.modelID, m.family, m.unlisted = name, name, detectFamily(name), true
-	m.adaptive = adaptiveClaude(name)
-	m.dropParams = slices.Clone(m.dropParams)
+	m.adaptive = m.family == familyClaude && adaptiveClaude(name)
+	m.output = m.family.defaultOutput()
 	return &m, nil
 }
 
@@ -204,14 +405,24 @@ func (p *Provider) messagesTarget(name string) (*bedrockruntime.Client, string) 
 
 // buildModels resolves every alias and the unlisted-model defaults.
 func (p *Provider) buildModels(cfg Config) error {
+	mode, err := parseCacheMode(cfg.CacheControlMode)
+	if err != nil {
+		return err
+	}
 	p.unlistedDefaults = model{
 		region:     p.defaultRegion,
 		client:     p.defaultClient,
 		dropParams: slices.Clone(cfg.DropParams),
+		cacheMode:  mode,
 	}
 	p.models = make(map[string]*model, len(cfg.Models))
 	for _, alias := range sortedKeys(cfg.Models) {
-		m, err := p.buildModel(cfg.AWS, alias, cfg.Models[alias])
+		warn := func(msg string) {
+			if cfg.Warn != nil {
+				cfg.Warn(alias, msg)
+			}
+		}
+		m, err := p.buildModel(cfg.AWS, alias, cfg.Models[alias], warn)
 		if err != nil {
 			if alias == "" {
 				return err
@@ -223,7 +434,7 @@ func (p *Provider) buildModels(cfg Config) error {
 	return nil
 }
 
-func (p *Provider) buildModel(awsCfg aws.Config, alias string, mc ModelConfig) (*model, error) {
+func (p *Provider) buildModel(awsCfg aws.Config, alias string, mc ModelConfig, warn func(string)) (*model, error) {
 	if alias == "" {
 		return nil, errors.New("alias name is empty")
 	}
@@ -232,7 +443,10 @@ func (p *Provider) buildModel(awsCfg aws.Config, alias string, mc ModelConfig) (
 	}
 	m := p.unlistedDefaults
 	m.alias, m.modelID, m.family = alias, mc.ID, detectFamily(mc.ID)
-	m.adaptive = adaptiveClaude(mc.ID)
+	m.adaptive = m.family == familyClaude && adaptiveClaude(mc.ID)
+	if err := m.setCacheAndOutput(mc, warn); err != nil {
+		return nil, err
+	}
 	if mc.InferenceProfile != "" {
 		m.modelID = mc.InferenceProfile
 	}
@@ -254,6 +468,37 @@ func (p *Provider) buildModel(awsCfg aws.Config, alias string, mc ModelConfig) (
 		m.dropParams = slices.Clone(mc.DropParams)
 	}
 	return &m, nil
+}
+
+// setCacheAndOutput sets the alias's cache mode (the provider's unless set),
+// structured output path and injection points. m.family must be set.
+func (m *model) setCacheAndOutput(mc ModelConfig, warn func(string)) error {
+	if mc.CacheControlMode != "" {
+		mode, err := parseCacheMode(mc.CacheControlMode)
+		if err != nil {
+			return err
+		}
+		m.cacheMode = mode
+	}
+	switch mc.StructuredOutput {
+	case "":
+		m.output = m.family.defaultOutput()
+	case "native":
+		m.output = outputNative
+	case "tool":
+		if m.family.embeddings() {
+			return fmt.Errorf(`structured_output "tool" does not apply to the %v family`, m.family)
+		}
+		m.output = outputTool
+	default:
+		return fmt.Errorf(`structured_output %q is not one of "native", "tool"`, mc.StructuredOutput)
+	}
+	points, err := buildPoints(m.family, m.cacheMode, mc.CacheControlInjectionPoints, warn)
+	if err != nil {
+		return err
+	}
+	m.points = points
+	return nil
 }
 
 // client returns the shared client for region, creating it once.

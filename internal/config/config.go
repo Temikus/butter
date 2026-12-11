@@ -156,6 +156,28 @@ type ProviderConfig struct {
 	SafetySettingsMode  string                 `yaml:"safety_settings_mode,omitempty"` // "default" | "enforce"
 	DropParams          []string               `yaml:"drop_params,omitempty"`
 	AllowUnlistedModels bool                   `yaml:"allow_unlisted_models,omitempty"`
+	CacheControlMode    string                 `yaml:"cache_control_mode,omitempty"` // Bedrock: "soft" (default) | "strict"
+
+	// Old Bedrock alias key names, parsed only to reject them here.
+	DeprecatedModelID    string   `yaml:"model_id,omitempty"`
+	DeprecatedRegion     string   `yaml:"aws_region_name,omitempty"`
+	DeprecatedDropParams []string `yaml:"additional_drop_params,omitempty"`
+}
+
+// DeprecatedKeysSet returns the old alias key names set at provider level,
+// with the key to use instead.
+func (p *ProviderConfig) DeprecatedKeysSet() []DeprecatedKey {
+	var keys []DeprecatedKey
+	if p.DeprecatedModelID != "" {
+		keys = append(keys, DeprecatedKey{Old: "model_id", New: "inference_profile"})
+	}
+	if p.DeprecatedRegion != "" {
+		keys = append(keys, DeprecatedKey{Old: "aws_region_name", New: "region"})
+	}
+	if p.DeprecatedDropParams != nil {
+		keys = append(keys, DeprecatedKey{Old: "additional_drop_params", New: "drop_params"})
+	}
+	return keys
 }
 
 // ModelConfig is one alias of a Vertex or Bedrock provider. An absent field
@@ -170,12 +192,34 @@ type ModelConfig struct {
 	// InferenceProfile (Bedrock) is an inference profile ID or ARN, sent as
 	// the model ID in place of ID. The model family is still read from ID.
 	InferenceProfile string `yaml:"inference_profile,omitempty"`
+	// Bedrock only. CacheControlMode inherits the provider value;
+	// StructuredOutput ("native" | "tool") defaults by model family.
+	CacheControlMode            string                `yaml:"cache_control_mode,omitempty"`
+	StructuredOutput            string                `yaml:"structured_output,omitempty"`
+	CacheControlInjectionPoints []CacheInjectionPoint `yaml:"cache_control_injection_points,omitempty"`
 
 	// Deprecated Bedrock key names; UseDeprecatedKeys moves them to the
 	// fields above.
 	DeprecatedModelID    string   `yaml:"model_id,omitempty"`               // inference_profile
 	DeprecatedRegion     string   `yaml:"aws_region_name,omitempty"`        // region
 	DeprecatedDropParams []string `yaml:"additional_drop_params,omitempty"` // drop_params
+}
+
+// CacheInjectionPoint is a cache marker butter adds to each chat request
+// for a Bedrock alias.
+type CacheInjectionPoint struct {
+	Location string `yaml:"location"`       // "message" | "tool_config"
+	Role     string `yaml:"role,omitempty"` // message points
+	// Index is any so a non-integer value is a startup error that names
+	// the point, not a YAML parse error.
+	Index   any           `yaml:"index,omitempty"`
+	Control *CacheControl `yaml:"control,omitempty"` // default {type: ephemeral}
+}
+
+// CacheControl is a cache marker.
+type CacheControl struct {
+	Type string `yaml:"type"`
+	TTL  string `yaml:"ttl,omitempty"` // "5m" | "1h"
 }
 
 // DeprecatedKey is an old alias key name and the key that replaces it.

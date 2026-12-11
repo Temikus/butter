@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"log/slog"
 	"net/http"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/temikus/butter/internal/config"
 	"github.com/temikus/butter/internal/provider"
 	"github.com/temikus/butter/internal/provider/bedrock/bedrocktest"
 )
@@ -213,14 +216,241 @@ func TestBedrockStartupFailures(t *testing.T) {
 	}
 }
 
+func TestBedrockProviderLevelOldKeys(t *testing.T) {
+	bedrockEnv(t)
+	for key, want := range map[string]string{
+		"aws_region_name: us-west-2":     `"aws_region_name" is not supported at provider level, use "region"`,
+		"additional_drop_params: []":     `"additional_drop_params" is not supported at provider level, use "drop_params"`,
+		"model_id: us.amazon.nova-2-lite": `"model_id" is not supported at provider level, use "inference_profile" on an alias`,
+	} {
+		t.Run(key, func(t *testing.T) {
+			registry, err := loadProviders(t, "  bedrock:\n    "+key+"\n")
+			if err == nil || !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), `"bedrock"`) {
+				t.Fatalf("error = %v, want it to contain %q", err, want)
+			}
+			if _, err := registry.Get("bedrock"); err == nil {
+				t.Error("failed provider was registered")
+			}
+		})
+	}
+}
+
+func TestBedrockCacheConfig(t *testing.T) {
+	bedrockEnv(t)
+	var logs bytes.Buffer
+	_, err := loadProvidersLog(t, `
+  bedrock:
+    region: us-east-1
+    cache_control_mode: soft
+    models:
+      nova:
+        id: amazon.nova-2-lite-v1:0
+        structured_output: native
+        cache_control_injection_points:
+          - location: message
+            role: system
+            control: {type: ephemeral, ttl: 5m}
+          - location: tool_config
+      claude:
+        id: us.anthropic.claude-sonnet-5-5
+        cache_control_mode: strict
+        cache_control_injection_points:
+          - {location: message, index: -1, control: {type: ephemeral, ttl: 1h}}
+          - {location: tool_config}
+`, &logs)
+	if err != nil {
+		t.Fatalf("registerProviders: %v", err)
+	}
+	for _, want := range []string{
+		`provider \"bedrock\" model \"nova\": cache_control_injection_points[0] (message): the nova family cannot take a cache ttl; ttl dropped`,
+		`provider \"bedrock\" model \"nova\": cache_control_injection_points[1] (tool_config): the nova family cannot cache tools; point dropped`,
+	} {
+		if n := strings.Count(logs.String(), want); n != 1 {
+			t.Errorf("warning %s logged %d times, want once; logs:\n%s", want, n, logs.String())
+		}
+	}
+	if n := strings.Count(logs.String(), "level=WARN"); n != 2 {
+		t.Errorf("%d warnings, want 2:\n%s", n, logs.String())
+	}
+}
+
+func TestBedrockCacheConfigFailures(t *testing.T) {
+	bedrockEnv(t)
+	tests := []struct {
+		name, yaml string
+		want       []string
+	}{
+		{"provider mode", `
+    cache_control_mode: hard
+`, []string{`cache_control_mode "hard"`}},
+		{"alias mode", `
+    models:
+      a: {id: amazon.nova-2-lite-v1:0, cache_control_mode: hard}
+`, []string{`model "a"`, `cache_control_mode "hard"`}},
+		{"structured_output", `
+    models:
+      a: {id: amazon.nova-2-lite-v1:0, structured_output: json}
+`, []string{`model "a"`, `structured_output "json"`}},
+		{"tool on embeddings", `
+    models:
+      a: {id: cohere.embed-v4:0, structured_output: tool}
+`, []string{`model "a"`, `structured_output "tool"`, "cohere-embed-v4"}},
+		{"index not an integer", `
+    models:
+      a:
+        id: amazon.nova-2-lite-v1:0
+        cache_control_injection_points: [{location: message, role: user}, {location: message, index: "1"}]
+`, []string{`model "a"`, "cache_control_injection_points[1]", "index must be an integer"}},
+		{"index a float", `
+    models:
+      a:
+        id: amazon.nova-2-lite-v1:0
+        cache_control_injection_points: [{location: message, index: 1.5}]
+`, []string{`model "a"`, "cache_control_injection_points[0]", "index must be an integer"}},
+		{"strict point the family cannot take", `
+    cache_control_mode: strict
+    models:
+      a:
+        id: amazon.nova-2-lite-v1:0
+        cache_control_injection_points: [{location: tool_config}]
+`, []string{`model "a"`, "cache_control_injection_points[0] (tool_config)", "strict"}},
+		{"bad point", `
+    models:
+      a:
+        id: amazon.nova-2-lite-v1:0
+        cache_control_injection_points: [{location: message, role: user, control: {type: ephemeral, ttl: 2h}}]
+`, []string{`model "a"`, `control.ttl "2h"`}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			registry, err := loadProviders(t, "  bedrock:\n    region: us-east-1\n"+strings.TrimPrefix(tt.yaml, "\n"))
+			if err == nil {
+				t.Fatalf("registerProviders succeeded, want an error containing %q", tt.want)
+			}
+			for _, w := range append([]string{`"bedrock"`}, tt.want...) {
+				if !strings.Contains(err.Error(), w) {
+					t.Errorf("error %q does not contain %q", err, w)
+				}
+			}
+			if _, err := registry.Get("bedrock"); err == nil {
+				t.Error("failed provider was registered")
+			}
+		})
+	}
+}
+
+// idle is the upstream idle timeout in the stall tests.
+const idle = 200 * time.Millisecond
+
+// stalledBedrock registers bedrock against a mock that sends headers and a
+// partial body (or one stream event), then stalls. maxAttempts sets the
+// SDK's AWS_MAX_ATTEMPTS.
+func stalledBedrock(t *testing.T, maxAttempts string) (*bedrocktest.Server, provider.Provider) {
+	t.Helper()
+	s := bedrockEnv(t)
+	t.Setenv("AWS_MAX_ATTEMPTS", maxAttempts)
+	s.SetHandler(func(c bedrocktest.Call) bedrocktest.Reply {
+		if c.Operation == bedrocktest.OpInvokeModelWithResponseStream {
+			r := bedrocktest.Stream(bedrocktest.Chunk(`{"type":"message_start"}`))
+			r.Stall = true
+			return r
+		}
+		return bedrocktest.Reply{Body: []byte(`{"id":`), Stall: true}
+	})
+	cfg, err := config.Load(writeFile(t, "config.yaml", []byte(`
+providers:
+  bedrock:
+    region: us-east-1
+    models:
+      claude: {id: us.anthropic.claude-sonnet-5-5}
+`)))
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	registry := provider.NewRegistry()
+	if _, err := registerProviders(registry, cfg.Providers, provider.NewHTTPClient(idle), slog.New(slog.DiscardHandler)); err != nil {
+		t.Fatalf("registerProviders: %v", err)
+	}
+	p, err := registry.Get("bedrock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s, p
+}
+
+// checkIdleError wants the idle timeout error after one idle period per
+// attempt, not a hang until the mock's StallLimit.
+func checkIdleError(t *testing.T, err error, start time.Time, attempts int) {
+	t.Helper()
+	elapsed := time.Since(start)
+	if err == nil || !strings.Contains(err.Error(), "upstream idle timeout") {
+		t.Errorf("error = %v, want the upstream idle timeout", err)
+	}
+	// Retry backoff adds up to 2s after the first attempt.
+	limit := time.Duration(attempts)*idle + time.Second
+	if attempts > 1 {
+		limit += 2 * time.Second
+	}
+	if elapsed < time.Duration(attempts)*idle || elapsed > limit {
+		t.Errorf("took %v, want %d idle periods (%v) and under %v", elapsed, attempts, idle, limit)
+	}
+}
+
+func TestBedrockIdleTimeout(t *testing.T) {
+	messages := []byte(`{"model":"claude","max_tokens":8,"messages":[]}`)
+	t.Run("messages", func(t *testing.T) {
+		_, p := stalledBedrock(t, "1")
+		start := time.Now()
+		_, err := p.(provider.AnthropicNativeHandler).HandleAnthropicNative(context.Background(), messages, http.Header{})
+		checkIdleError(t, err, start, 1)
+	})
+	t.Run("messages stream", func(t *testing.T) {
+		_, p := stalledBedrock(t, "1")
+		start := time.Now()
+		resp, err := p.(provider.AnthropicNativeHandler).HandleAnthropicNative(context.Background(),
+			[]byte(`{"model":"claude","max_tokens":8,"stream":true,"messages":[]}`), http.Header{})
+		if err != nil {
+			t.Fatalf("HandleAnthropicNative: %v", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		body, err := io.ReadAll(resp.Body)
+		if !strings.Contains(string(body), "message_start") {
+			t.Errorf("body = %q, want the event sent before the stall", body)
+		}
+		checkIdleError(t, err, start, 1)
+	})
+	t.Run("chat", func(t *testing.T) {
+		_, p := stalledBedrock(t, "1")
+		start := time.Now()
+		_, err := p.ChatCompletion(context.Background(), &provider.ChatRequest{
+			Model:   "claude",
+			RawBody: []byte(`{"model":"claude","messages":[{"role":"user","content":"hi"}]}`),
+		})
+		checkIdleError(t, err, start, 1)
+	})
+	// The SDK retryer re-sends a timed-out call over the same transport.
+	t.Run("retried", func(t *testing.T) {
+		s, p := stalledBedrock(t, "2")
+		start := time.Now()
+		_, err := p.(provider.AnthropicNativeHandler).HandleAnthropicNative(context.Background(), messages, http.Header{})
+		checkIdleError(t, err, start, 2)
+		if n := len(s.Calls()); n != 2 {
+			t.Errorf("mock saw %d calls, want 2", n)
+		}
+	})
+}
+
 func TestVertexRejectsBedrockAliasKeys(t *testing.T) {
 	ts := newTokenServer(t)
 	sa := writeFile(t, "sa.json", testSA(t, ts.URL))
 	for key, val := range map[string]string{
-		"inference_profile":      "p",
-		"model_id":               "p",
-		"aws_region_name":        "us-east-1",
-		"additional_drop_params": "[]",
+		"inference_profile":              "p",
+		"model_id":                       "p",
+		"aws_region_name":                "us-east-1",
+		"additional_drop_params":         "[]",
+		"cache_control_mode":             "soft",
+		"structured_output":              "native",
+		"cache_control_injection_points": "[{location: tool_config}]",
 	} {
 		t.Run(key, func(t *testing.T) {
 			_, err := loadProviders(t, `
@@ -234,6 +464,31 @@ func TestVertexRejectsBedrockAliasKeys(t *testing.T) {
 `)
 			if err == nil || !strings.Contains(err.Error(), `"vx"`) || !strings.Contains(err.Error(), `model "a"`) || !strings.Contains(err.Error(), `"`+key+`"`) {
 				t.Fatalf("error = %v, want it to name the provider, the alias and %q", err, key)
+			}
+		})
+	}
+}
+
+func TestVertexRejectsBedrockProviderKeys(t *testing.T) {
+	ts := newTokenServer(t)
+	sa := writeFile(t, "sa.json", testSA(t, ts.URL))
+	for key, val := range map[string]string{
+		"cache_control_mode":     "soft",
+		"model_id":               "p",
+		"aws_region_name":        "us-east-1",
+		"additional_drop_params": "[]",
+	} {
+		t.Run(key, func(t *testing.T) {
+			_, err := loadProviders(t, `
+  vx:
+    type: vertex
+    project: test-project
+    credentials_file: `+sa+`
+    region: us-central1
+    `+key+`: `+val+`
+`)
+			if err == nil || !strings.Contains(err.Error(), `"vx"`) || !strings.Contains(err.Error(), `"`+key+`" is not supported`) {
+				t.Fatalf("error = %v, want it to name the provider and %q", err, key)
 			}
 		})
 	}

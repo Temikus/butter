@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime"
@@ -195,6 +197,28 @@ func TestInvokeModelHeaders(t *testing.T) {
 	}
 	if c := s.Calls(); len(c) != 1 || c[0].Operation != bedrocktest.OpInvokeModel || string(c[0].Body) != `{"texts":["a"]}` {
 		t.Errorf("calls = %+v", c)
+	}
+}
+
+func TestStallHoldsReplyOpen(t *testing.T) {
+	s := bedrocktest.New(t, func(bedrocktest.Call) bedrocktest.Reply {
+		return bedrocktest.Reply{Body: []byte(`{"output":`), Stall: true}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, s.URL+"/model/m/converse", nil)
+	resp, err := s.Client().Do(req)
+	if err != nil {
+		t.Fatalf("headers did not arrive: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	start := time.Now()
+	_, err = io.ReadAll(resp.Body)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("read error = %v, want the client deadline", err)
+	}
+	if d := time.Since(start); d > bedrocktest.StallLimit/2 {
+		t.Errorf("stall did not end with the client: %v", d)
 	}
 }
 
