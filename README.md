@@ -41,7 +41,7 @@ Your App ──▶ Butter ──▶ OpenAI / Anthropic / Bedrock / Gemini / Groq
 - Built-in Prometheus metrics plugin (OTel SDK instruments, `/metrics` endpoint)
 - Built-in distributed tracing plugin (OTel SDK, OTLP HTTP export)
 - Response caching (in-memory LRU or Redis backend; SHA256 cache key; temperature=0 non-streaming only)
-- Config hot-reload (mtime polling, atomic engine swap — no restart required)
+- Config hot-reload of routing and provider keys (mtime polling, atomic engine swap, no restart). Other provider settings, such as Bedrock and Vertex `models:`, need a restart ([#177](https://github.com/Temikus/butter/issues/177))
 - **Application keys** for usage tracking and attribution — vend `btr_` tokens, track per-key request/token counts, optional enforcement via `require_key`, key lifecycle (revoke/rotate/expiry), per-key rate limiting, per-key Prometheus metrics, token counts on chat, streaming chat (OpenAI and Anthropic formats) and `/v1/embeddings`, structured audit log, and per-key scopes (model/provider restrictions with 403 enforcement)
 - Per-provider `credential_mode` — `stored` (default, inject managed keys) or `passthrough` (forward client's own auth headers unchanged)
 - Request body size cap (`server.max_request_bytes`, default 32 MiB) — bounds inbound bodies against memory-exhaustion DoS; over-cap requests get `413` (set negative to disable)
@@ -318,7 +318,7 @@ Clients send the alias as `model`. Route it to `bedrock` under `routing.models`,
 
 ### Moving from old Bedrock key names
 
-These old key names still work on an alias. Each use logs one warning at startup, for example `provider "bedrock" model "nova-lite": "aws_region_name" is deprecated, use "region"`. A config that names the model as `model: bedrock/<id>` sets `id: <id>` instead; Butter does not read `model`.
+These old key names still work on an alias. Each use logs one warning at startup, for example `provider "bedrock" model "nova-lite": "aws_region_name" is deprecated, use "region"`. If a config names the model as `model: bedrock/<id>`, write `id: <id>` instead; Butter ignores `model`.
 
 | Old | New |
 |---|---|
