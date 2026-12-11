@@ -1,6 +1,7 @@
 package bedrock
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/binary"
@@ -275,9 +276,9 @@ func cohereVectorsFrom(body []byte, n int) ([]json.RawMessage, error) {
 	var vecs []json.RawMessage
 	switch {
 	case len(r.Embeddings) > 0 && r.Embeddings[0] == '[':
-		if err := json.Unmarshal(r.Embeddings, &vecs); err != nil {
-			return nil, fmt.Errorf("embeddings: %v", err)
-		}
+		// Unmarshal has validated the array; splitting it in place avoids a
+		// second scan and a copy of every vector.
+		vecs = splitArray(r.Embeddings, n)
 	case len(r.Embeddings) > 0 && r.Embeddings[0] == '{':
 		var byType struct {
 			Float []json.RawMessage `json:"float"`
@@ -298,6 +299,92 @@ func cohereVectorsFrom(body []byte, n int) ([]json.RawMessage, error) {
 		}
 	}
 	return vecs, nil
+}
+
+// splitArray returns the elements of raw, a JSON array that encoding/json
+// has already validated, as subslices of raw. n sizes the result. On
+// invalid input it returns some subslices but does not panic.
+func splitArray(raw []byte, n int) []json.RawMessage {
+	out := make([]json.RawMessage, 0, n)
+	i := skipSpace(raw, 0)
+	if i >= len(raw) || raw[i] != '[' {
+		return out
+	}
+	for i++; ; {
+		i = skipSpace(raw, i)
+		if i >= len(raw) || raw[i] == ']' {
+			return out
+		}
+		end := skipValue(raw, i)
+		if end <= i {
+			return out
+		}
+		out = append(out, raw[i:end:end])
+		i = skipSpace(raw, end)
+		if i < len(raw) && raw[i] == ',' {
+			i++
+		}
+	}
+}
+
+func skipSpace(b []byte, i int) int {
+	for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') {
+		i++
+	}
+	return i
+}
+
+// skipValue returns the index just past the value at i, or len(b) when
+// the value does not end.
+func skipValue(b []byte, i int) int {
+	switch b[i] {
+	case '"':
+		return skipString(b, i)
+	case '[', '{':
+		return skipContainer(b, i)
+	}
+	// A number, true, false or null runs to the next delimiter.
+	for i < len(b) {
+		switch b[i] {
+		case ',', ']', '}', ' ', '\t', '\n', '\r':
+			return i
+		}
+		i++
+	}
+	return i
+}
+
+// skipContainer returns the index just past the array or object at i.
+func skipContainer(b []byte, i int) int {
+	depth := 0
+	for i < len(b) {
+		switch b[i] {
+		case '"':
+			i = skipString(b, i)
+			continue
+		case '[', '{':
+			depth++
+		case ']', '}':
+			if depth--; depth == 0 {
+				return i + 1
+			}
+		}
+		i++
+	}
+	return len(b)
+}
+
+// skipString returns the index just past the string that opens at i.
+func skipString(b []byte, i int) int {
+	for i++; i < len(b); i++ {
+		switch b[i] {
+		case '\\':
+			i++
+		case '"':
+			return i + 1
+		}
+	}
+	return len(b)
 }
 
 // titanEmbed makes one call per input, at most titanConcurrency at a time,
@@ -422,6 +509,7 @@ func appendEmbeddingsBody(alias string, vecs []json.RawMessage, tokens int, b64 
 	}
 	out := make([]byte, 0, size)
 	out = append(out, `{"object":"list","data":[`...)
+	var enc base64Vectors
 	for i, v := range vecs {
 		if i > 0 {
 			out = append(out, ',')
@@ -430,7 +518,7 @@ func appendEmbeddingsBody(alias string, vecs []json.RawMessage, tokens int, b64 
 		out = strconv.AppendInt(out, int64(i), 10)
 		out = append(out, `,"embedding":`...)
 		if b64 {
-			if out, err = embedAppendBase64(out, v); err != nil {
+			if out, err = enc.append(out, v); err != nil {
 				return nil, fmt.Errorf("embedding %d: %v", i, err)
 			}
 		} else {
@@ -447,14 +535,29 @@ func appendEmbeddingsBody(alias string, vecs []json.RawMessage, tokens int, b64 
 	return append(out, `}}`...), nil
 }
 
-// embedAppendBase64 appends values as a JSON string holding base64 of
-// little-endian float32, the bytes OpenAI returns for encoding_format base64.
-func embedAppendBase64(out []byte, values json.RawMessage) ([]byte, error) {
-	var fs []float32
+// base64Vectors encodes vectors for encoding_format base64, reusing its
+// buffers from one vector to the next.
+type base64Vectors struct {
+	fs  []float32
+	buf []byte
+}
+
+// append appends values as a JSON string holding base64 of little-endian
+// float32, the bytes OpenAI returns for encoding_format base64.
+func (e *base64Vectors) append(out []byte, values json.RawMessage) ([]byte, error) {
+	// One float per comma, plus one: sized once, so Unmarshal does not grow it.
+	if n := bytes.Count(values, []byte{','}) + 1; cap(e.fs) < n {
+		e.fs = make([]float32, 0, n)
+	}
+	fs := e.fs[:0]
 	if err := json.Unmarshal(values, &fs); err != nil {
 		return nil, fmt.Errorf("not a float array: %v", err)
 	}
-	buf := make([]byte, 4*len(fs))
+	e.fs = fs
+	if cap(e.buf) < 4*len(fs) {
+		e.buf = make([]byte, 4*len(fs))
+	}
+	buf := e.buf[:4*len(fs)]
 	for i, f := range fs {
 		binary.LittleEndian.PutUint32(buf[4*i:], math.Float32bits(f))
 	}

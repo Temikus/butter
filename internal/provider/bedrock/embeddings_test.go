@@ -581,7 +581,12 @@ func TestEmbeddingsTitanFailure(t *testing.T) {
 	t.Cleanup(func() { close(release) }) // runs before the server closes
 	p := mockProvider(t, s, Config{Models: embedModels})
 	input, _ := titanInputs(n)
+	start := time.Now()
 	resp, err := p.Embeddings(context.Background(), &provider.EmbeddingRequest{Model: "titan", RawBody: []byte(`{"input":` + input + `}`)})
+	// The hung calls end only when cancelled, or after 5 s.
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("Embeddings took %v: the failure did not cancel the calls in flight", d)
+	}
 	var pe *provider.ProviderError
 	if !errors.As(err, &pe) || pe.StatusCode != http.StatusTooManyRequests || !strings.Contains(pe.Message, "slow down") {
 		t.Fatalf("resp %v, err = %v, want the 429", resp, err)
@@ -599,6 +604,56 @@ func TestEmbeddingsTitanCanceled(t *testing.T) {
 	input, _ := titanInputs(titanConcurrency + 2)
 	if _, err := p.Embeddings(ctx, &provider.EmbeddingRequest{Model: "titan", RawBody: []byte(`{"input":` + input + `}`)}); err == nil {
 		t.Fatal("canceled request succeeded")
+	}
+}
+
+var splitArrayCases = []string{
+	`[]`,
+	` [ ] `,
+	`[[1,2],[3]]`,
+	"[ [1, 2] ,\n\t[3e-2, -4.5E+1] ]",
+	`[ [1, 2] , ["a]b", "c\"]"] ,[3]]`,
+	`[[[1,[2]],{"k":"]}"}],[],{"a":[1,{}]}]`,
+	`[1, "x", true, null, -0.5, {"a":"[,]"}]`,
+	`["\\", "\\\"", "]"]`,
+}
+
+func TestSplitArray(t *testing.T) {
+	for _, c := range splitArrayCases {
+		checkSplitArray(t, []byte(c))
+	}
+	got := splitArray([]byte(`[ [1, 2] , ["a]b", "c\"]"] ,[3]]`), 0)
+	if len(got) != 3 || string(got[1]) != `["a]b", "c\"]"]` {
+		t.Errorf("split = %q", got)
+	}
+}
+
+// FuzzSplitArray checks splitArray against encoding/json on valid arrays,
+// and that it does not panic on anything else.
+func FuzzSplitArray(f *testing.F) {
+	for _, c := range splitArrayCases {
+		f.Add([]byte(c))
+	}
+	f.Fuzz(func(t *testing.T, raw []byte) {
+		_ = splitArray(raw, 0)
+		checkSplitArray(t, raw)
+	})
+}
+
+func checkSplitArray(t *testing.T, raw []byte) {
+	t.Helper()
+	var want []json.RawMessage
+	if json.Unmarshal(raw, &want) != nil {
+		return // splitArray takes only valid arrays
+	}
+	got := splitArray(raw, len(want))
+	if len(got) != len(want) {
+		t.Fatalf("splitArray(%q) = %d elements %q, want %d", raw, len(got), got, len(want))
+	}
+	for i := range want {
+		if !bytes.Equal(got[i], want[i]) {
+			t.Errorf("splitArray(%q)[%d] = %q, want %q", raw, i, got[i], want[i])
+		}
 	}
 }
 

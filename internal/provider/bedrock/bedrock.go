@@ -250,8 +250,9 @@ func errorStatusCode(err error) int {
 	type httpErr interface {
 		HTTPStatusCode() int
 	}
+	// A transport failure (dial refused, reset) reports status 0.
 	var he httpErr
-	if errors.As(err, &he) {
+	if errors.As(err, &he) && he.HTTPStatusCode() >= 100 {
 		return he.HTTPStatusCode()
 	}
 	return 502

@@ -262,6 +262,9 @@ func TestErrorStatusCode(t *testing.T) {
 	}{
 		{"aws error with status", &mockHTTPError{code: 429}, 429},
 		{"aws error 503", &mockHTTPError{code: 503}, 503},
+		// A transport failure carries status 0; WriteHeader(0) would panic.
+		{"transport failure", &mockHTTPError{code: 0}, 502},
+		{"below 100", &mockHTTPError{code: 99}, 502},
 		{"generic error without status", &provider.ProviderError{Message: "test"}, 502},
 		{"plain error", fmt.Errorf("plain"), 502},
 	}
@@ -366,6 +369,28 @@ func TestHandleAnthropicNativeUpstreamError(t *testing.T) {
 	if !errors.As(err, &pe) || pe.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("err = %v, want 503 ProviderError", err)
 	}
+}
+
+// With nothing listening, the SDK error has status 0. Both paths must
+// still report 502, which failover and the transport can use.
+func TestUpstreamUnreachable(t *testing.T) {
+	s := bedrocktest.New(t, nil)
+	p := mockProvider(t, s, Config{Models: map[string]ModelConfig{"titan": {ID: "amazon.titan-embed-text-v2:0"}}})
+	s.Close()
+	ctx := context.Background()
+	check := func(what string, err error) {
+		t.Helper()
+		var pe *provider.ProviderError
+		if !errors.As(err, &pe) || pe.StatusCode != http.StatusBadGateway {
+			t.Errorf("%s: err = %v, want 502 ProviderError", what, err)
+		}
+	}
+	_, err := p.Embeddings(ctx, &provider.EmbeddingRequest{Model: "titan", RawBody: []byte(`{"model":"titan","input":"x"}`)})
+	check("embeddings", err)
+	_, err = p.HandleAnthropicNative(ctx, []byte(`{"model":"claude-x-1","max_tokens":8,"messages":[]}`), nil)
+	check("/v1/messages", err)
+	_, err = p.HandleAnthropicNative(ctx, []byte(`{"model":"claude-x-1","stream":true,"max_tokens":8,"messages":[]}`), nil)
+	check("/v1/messages stream", err)
 }
 
 // The seams are stubs until their tasks fill them: a listed model reaches a

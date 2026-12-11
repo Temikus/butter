@@ -235,35 +235,110 @@ func TestBedrockEmbeddings_TitanV2(t *testing.T) {
 	waitForUsage(t, url, key, modelUsage("titan-embed", int64(tokens), 0))
 }
 
+// With Bedrock unreachable the SDK error has status 0. Butter must answer
+// 502 with an error body, not drop the connection.
+func TestBedrockUnreachable(t *testing.T) {
+	mock := bedrocktest.New(t, nil)
+	url := bedrockEmbedServer(t, mock)
+	mock.Close()
+
+	for path, body := range map[string]string{
+		"/v1/embeddings": `{"model":"titan-embed","input":"x"}`,
+		"/v1/messages":   `{"model":"claude-x-1","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`,
+	} {
+		status, resp := post(t, url+path, body, nil)
+		if status != http.StatusBadGateway || !strings.Contains(string(resp), `"error"`) {
+			t.Errorf("%s: status %d: %s, want 502 with an error body", path, status, resp)
+		}
+	}
+}
+
+// An unreachable Bedrock fails over like any 502.
+func TestBedrockUnreachableFailover(t *testing.T) {
+	mock := bedrocktest.New(t, nil)
+	openai := mockOpenAI(t, openAIEmbeddingsSuccess)
+	anthropic := mockAnthropic(t, anthropicSuccess)
+	butter := newServerCfg().
+		withBedrock(bedrock.Config{AWS: mock.AWSConfig("us-east-1"), Models: bedrockEmbedModels}).
+		withProvider("openai", openai.URL).
+		withProvider("anthropic", anthropic.URL).
+		withModel("titan-embed", "bedrock", "openai").
+		withModel("claude-x-1", "bedrock", "anthropic").
+		withFailover().
+		build(t)
+	mock.Close()
+
+	for path, body := range map[string]string{
+		"/v1/embeddings": `{"model":"titan-embed","input":"x"}`,
+		"/v1/messages":   `{"model":"claude-x-1","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`,
+	} {
+		if status, resp := post(t, butter.URL+path, body, nil); status != http.StatusOK {
+			t.Errorf("%s: status %d: %s, want the second provider's 200", path, status, resp)
+		}
+	}
+}
+
 // ─── Benchmarks ──────────────────────────────────────────────────────────────
 //
 // Whole requests through Butter to the mock Bedrock, mirroring BenchmarkVertexEmbeddings:
 //   go test -tags integration -run '^$' -bench BedrockEmbeddings -benchmem ./tests/integration/
 
+// The replies carry 1024-dimension vectors, the models' default size, so
+// the translation cost shows. Vector sizes differ from BenchmarkVertexEmbeddings;
+// do not compare the two.
 func BenchmarkBedrockEmbeddings(b *testing.B) {
-	mock := bedrockEmbedMock(b)
+	vec := benchVector(1024)
+	cohere := []byte(`{"id":"x","embeddings":[` + vec + `,` + vec + `],"response_type":"embeddings_floats","texts":["hello","world"]}`)
+	titan := []byte(`{"embedding":` + vec + `,"inputTextTokenCount":1,"embeddingsByType":{"float":` + vec + `}}`)
+	mock := bedrocktest.New(b, func(c bedrocktest.Call) bedrocktest.Reply {
+		if strings.HasPrefix(c.ModelID, "amazon.titan") {
+			return bedrocktest.Reply{Body: titan}
+		}
+		return bedrocktest.Reply{Body: cohere, Header: http.Header{"X-Amzn-Bedrock-Input-Token-Count": {"2"}}}
+	})
 	mock.StopLogging()
+	awsCfg := mock.AWSConfig("us-east-1")
+	// Titan sends one call per input. With the default 2 idle connections
+	// per host the loop runs out of ephemeral ports.
+	awsCfg.HTTPClient = &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 64}}
 	butter := newServerCfg().
-		withBedrock(bedrock.Config{
-			AWS:    mock.AWSConfig("us-east-1"),
-			Models: map[string]bedrock.ModelConfig{"embed": {ID: "cohere.embed-v4:0"}},
-		}).
+		withBedrock(bedrock.Config{AWS: awsCfg, Models: map[string]bedrock.ModelConfig{
+			"cohere": {ID: "cohere.embed-v4:0"},
+			"titan":  {ID: "amazon.titan-embed-text-v2:0"},
+		}}).
 		withDefault("bedrock").
 		build(b)
 	client := butter.Client()
 	url := butter.URL + "/v1/embeddings"
-	payload := []byte(`{"model":"embed","input":["hello","world"]}`)
+	titanInputs := strings.TrimSuffix(strings.Repeat(`"hello",`, 8), ",")
 
-	b.ReportAllocs()
-	for b.Loop() {
-		resp, err := client.Post(url, "application/json", bytes.NewReader(payload))
-		if err != nil {
-			b.Fatal(err)
-		}
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			b.Fatalf("status %d", resp.StatusCode)
-		}
+	for _, bc := range []struct{ name, payload string }{
+		{"cohere-2", `{"model":"cohere","input":["hello","world"]}`},
+		{"titan-8", `{"model":"titan","input":[` + titanInputs + `]}`},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			payload := []byte(bc.payload)
+			b.ReportAllocs()
+			for b.Loop() {
+				resp, err := client.Post(url, "application/json", bytes.NewReader(payload))
+				if err != nil {
+					b.Fatal(err)
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					b.Fatalf("status %d", resp.StatusCode)
+				}
+			}
+		})
 	}
+}
+
+// benchVector is a JSON array of n six-decimal floats.
+func benchVector(n int) string {
+	parts := make([]string, n)
+	for i := range parts {
+		parts[i] = strconv.FormatFloat(float64(i)/float64(n)-0.5, 'f', 6, 64)
+	}
+	return "[" + strings.Join(parts, ",") + "]"
 }
