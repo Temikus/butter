@@ -21,6 +21,7 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version: "1.27"
+          check-latest: true # ship the latest patch, not the runner's cached one
 
       # cosign for keyless signing of the checksums file (GoReleaser signs: block).
       - name: Install cosign
