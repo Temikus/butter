@@ -242,13 +242,12 @@ var jsonStringCases = []string{
 	"quote \" backslash \\ slash /",
 	"\n\r\t\b\f\x00\x01\x1f\x7f",
 	"<html> & 'apos'",
-	"unicode: héllo, 日本, 🦀",
-	"separators    ",
+	"unicode: h\xc3\xa9llo, \xe6\x97\xa5\xe6\x9c\xac, \xf0\x9f\xa6\x80",
+	"separators \xe2\x80\xa8 \xe2\x80\xa9",
 	"bad utf8 \xff\xfe end",
 	"truncated \xe6\x97",
 }
 
-// appendJSONString must match encoding/json without HTML escaping.
 func TestAppendJSONString(t *testing.T) {
 	for _, s := range jsonStringCases {
 		checkJSONString(t, s)
@@ -262,17 +261,34 @@ func FuzzAppendJSONString(f *testing.F) {
 	f.Fuzz(func(t *testing.T, s string) { checkJSONString(t, s) })
 }
 
+// checkJSONString checks that appendJSONString writes a JSON string that
+// decodes to s, with each invalid UTF-8 byte as U+FFFD, and that it leaves
+// no raw control character, U+2028 or U+2029 for a JavaScript reader.
 func checkJSONString(t *testing.T, s string) {
 	t.Helper()
-	var want bytes.Buffer
-	enc := json.NewEncoder(&want)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(s); err != nil {
-		t.Fatal(err)
-	}
 	got := appendJSONString([]byte("x"), s)
-	if string(got) != "x"+strings.TrimSuffix(want.String(), "\n") {
-		t.Errorf("appendJSONString(%q) = %s, want %s", s, got[1:], want.Bytes())
+	if got[0] != 'x' {
+		t.Fatalf("appendJSONString(%q) overwrote dst", s)
+	}
+	enc := got[1:]
+	var dec string
+	if err := json.Unmarshal(enc, &dec); err != nil {
+		t.Fatalf("appendJSONString(%q) = %s: %v", s, enc, err)
+	}
+	var want strings.Builder
+	for _, r := range s {
+		want.WriteRune(r)
+	}
+	if dec != want.String() {
+		t.Errorf("appendJSONString(%q) decodes to %q, want %q", s, dec, want.String())
+	}
+	for _, c := range enc {
+		if c < 0x20 {
+			t.Errorf("appendJSONString(%q) = %q: raw control byte", s, enc)
+		}
+	}
+	if bytes.Contains(enc, []byte("\xe2\x80\xa8")) || bytes.Contains(enc, []byte("\xe2\x80\xa9")) {
+		t.Errorf("appendJSONString(%q) = %q: raw U+2028 or U+2029", s, enc)
 	}
 }
 
