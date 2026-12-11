@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
 	"unicode/utf8"
@@ -297,7 +298,7 @@ func readKeptBody(r io.Reader, n int64) ([]byte, error) {
 	b := make([]byte, 0, n+1) // +1: the read that sees EOF needs room
 	for {
 		if len(b) == cap(b) {
-			b = append(b, 0)[:len(b)]
+			b = slices.Grow(b, cap(b)) // double: append grows large slices by 1.25x
 		}
 		m, err := r.Read(b[len(b):cap(b)])
 		b = b[:len(b)+m]

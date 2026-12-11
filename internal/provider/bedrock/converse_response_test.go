@@ -15,6 +15,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime"
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime/document"
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime/types"
+	"github.com/aws/smithy-go/middleware"
 
 	"github.com/temikus/butter/internal/provider"
 	"github.com/temikus/butter/internal/provider/bedrock/bedrocktest"
@@ -31,7 +32,9 @@ import (
 var testRequest = &converseRequest{Messages: []types.Message{{
 	Role:    types.ConversationRoleUser,
 	Content: []types.ContentBlock{&types.ContentBlockMemberText{Value: "hi"}},
-}}}
+}}, ToolConfig: &types.ToolConfiguration{Tools: []types.Tool{&types.ToolMemberToolSpec{Value: types.ToolSpecification{
+	Name: aws.String("lookup"), InputSchema: &types.ToolInputSchemaMemberJson{Value: toolHistorySchema},
+}}}}}
 
 func readFixture(t testing.TB, name string) string {
 	t.Helper()
@@ -200,6 +203,88 @@ func TestTranslateConverseResponseToolArgumentsExact(t *testing.T) {
 	}
 	if got := msg.ToolCalls[0].Function.Arguments; got != args {
 		t.Errorf("arguments =\n  %s\nwant\n  %s", got, args)
+	}
+}
+
+// A request with no tools cannot get a toolUse back, so converse keeps no
+// body: a reply that has one anyway gets the SDK's float form.
+func TestConverseNoToolsKeepsNoBody(t *testing.T) {
+	s := bedrocktest.New(t, func(bedrocktest.Call) bedrocktest.Reply {
+		return bedrocktest.JSON(`{"output":{"message":{"role":"assistant","content":[` +
+			`{"toolUse":{"toolUseId":"t1","name":"lookup","input":{"id":12345678901234567890}}}]}},"stopReason":"tool_use",` +
+			`"usage":{"inputTokens":1,"outputTokens":1,"totalTokens":2},"metrics":{"latencyMs":1}}`)
+	})
+	p, err := NewFromConfig(Config{AWS: s.AWSConfig("us-east-1"), Models: map[string]ModelConfig{"claude": {ID: "m.claude"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := p.resolveModel("claude")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := converse(context.Background(), m, &converseRequest{Messages: testRequest.Messages})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kb := out.ResultMetadata.Get(keptBodyKey{}); kb != nil {
+		t.Fatalf("body kept for a request with no tools")
+	}
+	b, err := translateConverseResponse(out, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(b, []byte(`{\"id\":12345678901234567000}`)) {
+		t.Errorf("arguments not from the SDK document: %s", b)
+	}
+}
+
+// Kept inputs are used only for the toolUse block at the same position
+// with the same id; otherwise the SDK's document is used.
+func TestTranslateConverseResponseKeptInputMismatch(t *testing.T) {
+	sdkTool := func(id string) types.ContentBlock {
+		return &types.ContentBlockMemberToolUse{Value: types.ToolUseBlock{
+			ToolUseId: aws.String(id), Name: aws.String("lookup"),
+			Input: document.NewLazyDocument(map[string]any{"src": "sdk"}),
+		}}
+	}
+	for name, tt := range map[string]struct {
+		kept string
+		want string
+	}{
+		"other id":   {`{"toolUse":{"toolUseId":"other","name":"lookup","input":{"src":"kept"}}}`, `[{"src":"sdk"},{"src":"sdk"}]`},
+		"fewer kept": {`{"toolUse":{"toolUseId":"t1","name":"lookup","input":{"src":"kept"}}}`, `[{"src":"kept"},{"src":"sdk"}]`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var md middleware.Metadata
+			md.Set(keptBodyKey{}, &keptBody{data: []byte(`{"output":{"message":{"role":"assistant","content":[` + tt.kept + `]}}}`)})
+			out := &bedrockruntime.ConverseOutput{
+				Output:         &types.ConverseOutputMemberMessage{Value: types.Message{Content: []types.ContentBlock{sdkTool("t1"), sdkTool("t2")}}},
+				StopReason:     types.StopReasonToolUse,
+				ResultMetadata: md,
+			}
+			b, err := translateConverseResponse(out, &model{alias: "x"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var msg struct {
+				ToolCalls []struct {
+					Function struct{ Arguments string } `json:"function"`
+				} `json:"tool_calls"`
+			}
+			var cb chatBody
+			if err := json.Unmarshal(b, &cb); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(cb.Choices[0].Message, &msg); err != nil {
+				t.Fatal(err)
+			}
+			var got []json.RawMessage
+			for _, tc := range msg.ToolCalls {
+				got = append(got, json.RawMessage(tc.Function.Arguments))
+			}
+			g, _ := json.Marshal(got)
+			jsonEqual(t, "arguments", g, tt.want)
+		})
 	}
 }
 

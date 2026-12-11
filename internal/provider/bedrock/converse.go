@@ -59,7 +59,12 @@ func (p *Provider) ChatCompletionStream(ctx context.Context, req *provider.ChatR
 }
 
 func converse(ctx context.Context, m *model, cr *converseRequest) (*bedrockruntime.ConverseOutput, error) {
-	out, err := m.client.Converse(ctx, cr.converseInput(m.modelID), keepConverseBody)
+	// Only a request that offers tools can get a toolUse block back.
+	var opts []func(*bedrockruntime.Options)
+	if cr.ToolConfig != nil {
+		opts = keepBodyOpts
+	}
+	out, err := m.client.Converse(ctx, cr.converseInput(m.modelID), opts...)
 	if err != nil {
 		return nil, awsError(err)
 	}
@@ -73,3 +78,5 @@ func converseStream(ctx context.Context, m *model, cr *converseRequest) (*bedroc
 	}
 	return out, nil
 }
+
+var keepBodyOpts = []func(*bedrockruntime.Options){keepConverseBody}

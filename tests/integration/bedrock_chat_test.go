@@ -689,9 +689,11 @@ func BenchmarkBedrockChatNonStreaming(b *testing.B) {
 	benchBedrockChat(b, "response-text.json", `{"model":"claude","messages":[{"role":"user","content":"hi"}]}`)
 }
 
-// A reply with tool calls takes the raw tool-input path.
+// A request with tools keeps the body; the reply's tool calls take their
+// arguments from it.
 func BenchmarkBedrockChatNonStreamingToolUse(b *testing.B) {
-	benchBedrockChat(b, "response-tool-use.json", `{"model":"claude","messages":[{"role":"user","content":"hi"}]}`)
+	benchBedrockChat(b, "response-tool-use.json", `{"model":"claude","messages":[{"role":"user","content":"hi"}],`+
+		`"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]}`)
 }
 
 func BenchmarkBedrockChatStreaming(b *testing.B) {
