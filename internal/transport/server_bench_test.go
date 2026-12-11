@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/temikus/butter/internal/appkey"
 	"github.com/temikus/butter/internal/config"
 	"github.com/temikus/butter/internal/provider"
 	"github.com/temikus/butter/internal/provider/openrouter"
@@ -27,7 +28,7 @@ func setupBenchServer(b *testing.B, mockProviderURL string) *httptest.Server {
 	return setupBenchServerWithClient(b, mockProviderURL, nil)
 }
 
-func setupBenchServerWithClient(b *testing.B, mockProviderURL string, client *http.Client) *httptest.Server {
+func setupBenchServerWithClient(b *testing.B, mockProviderURL string, client *http.Client, opts ...transport.Option) *httptest.Server {
 	b.Helper()
 
 	cfg := &config.Config{
@@ -52,7 +53,7 @@ func setupBenchServerWithClient(b *testing.B, mockProviderURL string, client *ht
 	registry.Register(openrouter.New(mockProviderURL, client))
 
 	engine := proxy.NewEngine(registry, cfg, logger, nil)
-	srv := transport.NewServer(&cfg.Server, engine, logger, nil)
+	srv := transport.NewServer(&cfg.Server, engine, logger, nil, opts...)
 
 	return httptest.NewServer(srv.Handler())
 }
@@ -78,6 +79,50 @@ func BenchmarkNonStreamingRequest(b *testing.B) {
 		}
 		_, _ = io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
+	}
+}
+
+// BenchmarkEmbeddingsRequest covers /v1/embeddings without and with an app
+// key; the app-key case adds the async usage record.
+func BenchmarkEmbeddingsRequest(b *testing.B) {
+	mockProv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.1,0.2]}],"model":"test","usage":{"prompt_tokens":8,"total_tokens":8}}`)
+	}))
+	defer mockProv.Close()
+
+	const key = "btr_benchembed0000000000"
+	store := appkey.NewStore(slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	store.Provision(key, "bench")
+
+	reqBody := `{"model":"test","input":"hello world"}`
+	for _, bc := range []struct {
+		name string
+		key  string
+		opts []transport.Option
+	}{
+		{name: "NoAppKeys"},
+		{name: "AppKey", key: key, opts: []transport.Option{transport.WithAppKeyStore(store, "X-Butter-App-Key", false)}},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			ts := setupBenchServerWithClient(b, mockProv.URL, nil, bc.opts...)
+			defer ts.Close()
+
+			b.ReportAllocs()
+			for b.Loop() {
+				req, _ := http.NewRequest("POST", ts.URL+"/v1/embeddings", strings.NewReader(reqBody))
+				req.Header.Set("Content-Type", "application/json")
+				if bc.key != "" {
+					req.Header.Set("X-Butter-App-Key", bc.key)
+				}
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					b.Fatal(err)
+				}
+				_, _ = io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+			}
+		})
 	}
 }
 

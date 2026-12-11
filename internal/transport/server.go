@@ -744,6 +744,25 @@ func (s *Server) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 		s.chain.RunPostHTTP(pctx)
 	}
 
+	// Async usage tracking — never blocks the response path. The engine does
+	// not set pctx.Model for embeddings, so the model comes from the request
+	// body, parsed in the goroutine.
+	if s.appKeyStore != nil {
+		if key, ok := appkey.FromContext(r.Context()); ok {
+			reqBody := body
+			rawBody := resp.RawBody
+			store := s.appKeyStore
+			go func() {
+				var req struct {
+					Model string `json:"model"`
+				}
+				_ = json.Unmarshal(reqBody, &req)
+				pt, _ := appkey.ExtractUsage(rawBody)
+				store.RecordRequest(key, req.Model, false, pt, 0)
+			}()
+		}
+	}
+
 	for k, vs := range resp.Headers {
 		switch k {
 		case "Content-Length", "Transfer-Encoding", "Content-Type":
