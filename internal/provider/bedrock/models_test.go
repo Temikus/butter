@@ -212,6 +212,15 @@ func TestNewFromConfigErrors(t *testing.T) {
 		{"malformed ARN", func(c *Config) {
 			c.Models["x"] = ModelConfig{ID: "cohere.embed-v4:0", InferenceProfile: "arn:aws:bedrock"}
 		}, `model "x": inference_profile "arn:aws:bedrock" is not a valid ARN`},
+		{"ARN no partition", func(c *Config) {
+			c.Models["x"] = ModelConfig{ID: "cohere.embed-v4:0", InferenceProfile: "arn::bedrock:us-east-1:123456789012:inference-profile/p"}
+		}, `model "x": inference_profile "arn::bedrock:`},
+		{"ARN other service", func(c *Config) {
+			c.Models["x"] = ModelConfig{ID: "cohere.embed-v4:0", InferenceProfile: "arn:aws:s3:us-east-1:123456789012:inference-profile/p"}
+		}, `model "x": inference_profile "arn:aws:s3:`},
+		{"ARN no resource", func(c *Config) {
+			c.Models["x"] = ModelConfig{ID: "cohere.embed-v4:0", InferenceProfile: "arn:aws:bedrock:us-east-1:123456789012:"}
+		}, `model "x": inference_profile "arn:aws:bedrock:us-east-1:123456789012:" is not a valid ARN`},
 		{"no region anywhere", func(c *Config) { c.AWS.Region, c.Region = "", "" }, `model "claude": no region`},
 		{"unlisted with no region", func(c *Config) {
 			c.AWS.Region, c.Region, c.Models, c.AllowUnlistedModels = "", "", nil, true

@@ -627,12 +627,13 @@ func (p *Provider) client(awsCfg aws.Config, region string) *bedrockruntime.Clie
 }
 
 // arnRegion reads the region of "arn:partition:bedrock:region:account:resource".
+// Any resource type passes: Bedrock takes several.
 func arnRegion(s string) (region string, isARN bool, err error) {
 	if !strings.HasPrefix(s, "arn:") {
 		return "", false, nil
 	}
 	parts := strings.SplitN(s, ":", 6)
-	if len(parts) < 6 || parts[3] == "" {
+	if len(parts) < 6 || parts[1] == "" || parts[2] != "bedrock" || parts[3] == "" || parts[5] == "" {
 		return "", true, fmt.Errorf("inference_profile %q is not a valid ARN", s)
 	}
 	return parts[3], true, nil
