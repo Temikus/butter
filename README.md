@@ -27,7 +27,7 @@ Your App ──▶ Butter ──▶ OpenAI / Anthropic / Bedrock / Gemini / Groq
 
 - OpenAI-compatible API — `/v1/chat/completions` (streaming & non-streaming), `/v1/embeddings`, `/v1/models`
 - Anthropic Messages API — `POST /v1/messages` (streaming & non-streaming), with failover across Anthropic-native providers
-- **11 providers**: OpenAI, Anthropic, AWS Bedrock, Azure OpenAI, Gemini, OpenRouter, Groq, Mistral, Together.ai, Fireworks, Perplexity — shared `openaicompat` base for OpenAI-compatible APIs; `AnthropicNativeHandler` interface for Anthropic-format providers (Anthropic, Bedrock)
+- **12 providers**: OpenAI, Anthropic, AWS Bedrock, Azure OpenAI, Gemini, Google Cloud Vertex AI, OpenRouter, Groq, Mistral, Together.ai, Fireworks, Perplexity — shared `openaicompat` base for OpenAI-compatible APIs; `AnthropicNativeHandler` interface for Anthropic-format providers (Anthropic, Bedrock, Vertex AI)
 - Anthropic & Gemini format translation (OpenAI requests automatically converted to/from native formats)
 - Multi-provider routing with model-specific provider lists and priority/round-robin strategies
 - Weighted random key selection with per-key model allowlists
@@ -53,15 +53,12 @@ Your App ──▶ Butter ──▶ OpenAI / Anthropic / Bedrock / Gemini / Groq
 - **CI security scanning** — gosec SAST, betterleaks secret detection, Grype vulnerability scanning on push and weekly schedule; results uploaded to the GitHub Security tab as SARIF
 - See [SECURITY.md](SECURITY.md) for the vulnerability disclosure policy and security architecture overview
 
-**Coming soon:**
-- More providers (Vertex AI)
-
 ## Quick Start
 
 ### Prerequisites
 
 - Go 1.26+
-- An API key for a supported provider ([OpenAI](https://platform.openai.com/), [Anthropic](https://console.anthropic.com/), [AWS Bedrock](https://aws.amazon.com/bedrock/), [Azure OpenAI](https://azure.microsoft.com/en-us/products/ai-services/openai-service), [Google Gemini](https://ai.google.dev/), [OpenRouter](https://openrouter.ai/), [Groq](https://console.groq.com/), [Mistral](https://console.mistral.ai/), [Together.ai](https://api.together.xyz/), [Fireworks](https://fireworks.ai/), [Perplexity](https://www.perplexity.ai/), or any OpenAI-compatible API)
+- Credentials for a supported provider, usually an API key ([OpenAI](https://platform.openai.com/), [Anthropic](https://console.anthropic.com/), [AWS Bedrock](https://aws.amazon.com/bedrock/), [Azure OpenAI](https://azure.microsoft.com/en-us/products/ai-services/openai-service), [Google Gemini](https://ai.google.dev/), [Google Cloud Vertex AI](https://cloud.google.com/vertex-ai) (a service-account key, not an API key), [OpenRouter](https://openrouter.ai/), [Groq](https://console.groq.com/), [Mistral](https://console.mistral.ai/), [Together.ai](https://api.together.xyz/), [Fireworks](https://fireworks.ai/), [Perplexity](https://www.perplexity.ai/), or any OpenAI-compatible API)
 
 ### 1. Install
 
@@ -241,6 +238,122 @@ const completion = await client.chat.completions.create({
 console.log(completion.choices[0].message.content);
 ```
 
+## Google Cloud Vertex AI
+
+A provider entry with `type: vertex` is one Google Cloud project and one service account. The name is free: routes, app-key scopes, metrics and `/native/{provider}/*` use it. Several entries may share a project.
+
+| Butter endpoint | Vertex API |
+|---|---|
+| `POST /v1/chat/completions` (Gemini, streaming and not) | OpenAI-compatible `endpoints/openapi/chat/completions` |
+| `POST /v1/messages` (Claude, streaming and not) | `publishers/anthropic/models/{id}:rawPredict` and `:streamRawPredict` |
+| `POST /v1/embeddings` | `publishers/google/models/{id}:predict` |
+| `/native/{provider}/*` | any path under `/v1/projects/{project}/locations/{region}` of the provider's default region |
+
+```yaml
+providers:
+  vertex-team-a:
+    type: vertex
+    project: my-project-a
+    credentials_env: VERTEX_SA_TEAM_A     # the variable's name; it holds SA JSON or a path to it
+    region: global                        # default location for this entry's aliases
+    models:                               # client-facing alias: upstream model
+      gemini-flash-team-a:
+        id: gemini-3.5-flash
+        safety_settings:
+          - {category: HARM_CATEGORY_HARASSMENT, method: SEVERITY, threshold: BLOCK_LOW_AND_ABOVE}
+      claude-sonnet-team-a:
+        id: claude-sonnet-4-6             # or publisher/model, e.g. anthropic/claude-sonnet-4-6
+        region: us-east5
+      embed-team-a:
+        id: text-embedding-005
+        region: us-central1
+
+  vertex-fallbacks:
+    type: vertex
+    project: my-project-fallbacks
+    credentials_file: /etc/butter/fallbacks-sa.json
+    region: global
+    models:
+      gemini-flash-team-a:
+        id: gemini-3.5-flash
+        safety_settings:                  # same default on every leg of the route
+          - {category: HARM_CATEGORY_HARASSMENT, method: SEVERITY, threshold: BLOCK_LOW_AND_ABOVE}
+      claude-sonnet-team-a: {id: claude-sonnet-4-6, region: us-east5}
+
+routing:
+  models:
+    gemini-flash-team-a:
+      providers: [vertex-team-a, vertex-fallbacks]
+    claude-sonnet-team-a:
+      providers: [vertex-team-a, vertex-fallbacks]
+    embed-team-a:
+      providers: [vertex-team-a]
+```
+
+| Field | Where | Meaning |
+|---|---|---|
+| `type` | provider | `vertex`. Needed unless the entry is named `vertex`; the name sets the type only when it matches one. |
+| `project` | provider | Google Cloud project ID. Required. |
+| `credentials_env`, `credentials_file` | provider | Set exactly one. See [Credentials](#credentials). |
+| `region` | provider, alias | Location. Required on the provider; an alias value overrides it. See [Regions](#regions). |
+| `models` | provider | Aliases. `id` is the upstream model: `publisher/model`, or a bare name, where `claude-*` means `anthropic` and anything else `google`. |
+| `safety_settings` | provider, alias | Gemini safety settings, passed to Google as written. |
+| `safety_settings_mode` | provider, alias | `default` or `enforce`. See [Safety settings](#safety-settings). |
+| `drop_params` | provider, alias | Top-level request fields removed before the call. Embeddings read only `input`, `dimensions` and `encoding_format`, so there only the last two can be dropped. `encoding_format: base64` returns base64 float32 vectors, as OpenAI does; dropping `encoding_format` returns floats instead. |
+| `allow_unlisted_models` | provider | Serve model names not under `models`, with the provider-level settings. Off by default. For an unlisted Claude name, a trailing `-YYYYMMDD` becomes `@YYYYMMDD`. |
+| `base_url` | provider | Replaces the scheme and host of every Vertex URL. For tests against a mock. |
+
+An alias value replaces the provider value; lists are not merged, and an empty list on an alias clears the provider's list. `keys`, `model_map` and `credential_mode: passthrough` on a vertex entry fail startup.
+
+### Aliases and cost isolation
+
+Clients send the alias as `model`. Each provider in the alias's route maps it to its own upstream model and region, so failover moves the call to the next project. A route can also list a non-Vertex provider that accepts the alias name, such as Bedrock with a `model_map` entry for it.
+
+A vertex provider serves only its listed aliases. Unless `allow_unlisted_models` is on, any other model name gets a 404 with no upstream call, also when the client names the provider in the request's `provider` field.
+
+Cost isolation comes from the route: an alias routes to one team's project, so its spend lands there. Scope each consumer's app key to its aliases with `allowed_models`. Keep `allowed_providers` out of consumer keys, so provider names stay internal and can change. A second project in a route is billed whenever failover reaches it, so list only projects that may carry that team's spend.
+
+Chat and Claude responses carry Google's `model` value, not the alias, because the body is relayed as bytes. Embeddings responses are translated and carry the alias. Metrics and the cache key use the alias. `/v1/models` lists an alias only when it has a route under `routing.models`.
+
+### Credentials
+
+Butter uses a service-account key only. Application Default Credentials and workload identity are not used: an entry without credentials fails startup.
+
+- `credentials_env` names a variable that Butter reads at startup. It is not `${VAR}` substitution, because key JSON expanded into YAML would parse as a map. A value starting with `{` is the key JSON; anything else is a path to the key file.
+- `credentials_file` is a path to the key file.
+
+A key file is re-read on every token refresh, so a rotated file needs no restart. Key JSON in the variable needs a restart. Missing or malformed credentials fail startup.
+
+Vertex providers start concurrently, so startup waits at most one 10 s token fetch. A failed fetch is logged and retried in the background. A token is refreshed 5 minutes before it expires. Until a provider has a valid token it returns 503, which fails over when 503 is in `retry_on`.
+
+### Regions
+
+| Location | Host |
+|---|---|
+| `global` | `aiplatform.googleapis.com` |
+| `us`, `eu` (multi-region) | `aiplatform.us.rep.googleapis.com`, `aiplatform.eu.rep.googleapis.com` |
+| any other, e.g. `us-central1` | `{region}-aiplatform.googleapis.com` |
+
+Models differ by location; check Google's location list for each one. In our live test, `text-embedding-005` and `gemini-embedding-001` returned 404 on `us`; we expect the same on `eu` but have not tested it. Anthropic's docs say regional locations such as `us-east5` serve Claude models up to Sonnet 4.6, and newer ones only on `global`, `us` or `eu`. We have not confirmed this. Butter does not check either at startup. A model missing from a location returns Google's 404, which fails over only when 404 is in `retry_on`.
+
+### Safety settings
+
+Safety settings apply to Gemini chat. Butter sends them to Google in `extra_body.google.safety_settings`. A request may carry its own there or as a top-level `safety_settings` field; Butter moves the top-level field, which Google would ignore.
+
+| `safety_settings_mode` | Behaviour |
+|---|---|
+| `default` (the default) | The request's settings win. Configured settings apply only when the request has none. |
+| `enforce` | Configured settings win. Butter replaces the request's settings, in either place, and returns no error. |
+
+Any other value fails startup, and so does `enforce` with no `safety_settings` for that alias.
+
+A blocked reply has `finish_reason: "content_filter"`. Google omits the message on that choice, so Butter adds `"message": {"role": "assistant", "content": null}`, or `"delta": {}` in a stream. In a stream, text sent before the block has already reached the client.
+
+### Not supported yet
+
+- Claude on `/v1/chat/completions`: a Claude alias returns 400 there. Use `/v1/messages`.
+- Reasoning tokens in app-key usage: for Gemini thinking models, Google's `completion_tokens` excludes reasoning tokens, so recorded output tokens are lower than billed output.
+
 ## Development
 
 A [`justfile`](https://github.com/casey/just) is provided for common tasks:
@@ -299,6 +412,7 @@ butter/
 │       ├── azureopenai/         Azure OpenAI provider (api-key auth, deployment URLs)
 │       ├── bedrock/             AWS Bedrock provider (SigV4, AnthropicNativeHandler)
 │       ├── gemini/              Google Gemini provider (format translation)
+│       ├── vertex/              Google Cloud Vertex AI provider (OAuth service account, aliases)
 │       ├── openrouter/          OpenRouter provider
 │       ├── groq/                Groq provider
 │       ├── mistral/             Mistral provider

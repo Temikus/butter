@@ -1,0 +1,6 @@
+data: {"choices":[{"delta":{"content":"Here are 20 company","role":"assistant"},"index":0,"logprobs":null}],"created":1796772004,"id":"pJAYa52eCNbHqMgPpI_t0Qo","model":"google/gemini-2.5-flash-lite","object":"chat.completion.chunk","system_fingerprint":""}
+
+data: {"choices":[{"finish_reason":"content_filter","index":0,"logprobs":null}],"created":1796772004,"id":"pJAYa52eCNbHqMgPpI_t0Qo","model":"google/gemini-2.5-flash-lite","object":"chat.completion.chunk","system_fingerprint":"","usage":{"completion_tokens":32,"extra_properties":{"google":{"traffic_type":"ON_DEMAND"}},"prompt_tokens":117,"total_tokens":149}}
+
+data: [DONE]
+

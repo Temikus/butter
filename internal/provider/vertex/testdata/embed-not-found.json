@@ -1,0 +1,7 @@
+{
+  "error": {
+    "code": 404,
+    "message": "Publisher model `projects/test-project/locations/us/publishers/google/models/text-embedding-005` was not found or your project does not have access to it. Ensure you are using a valid model name and that the model is available in the specified region. For more information, see: https://docs.cloud.google.com/gemini-enterprise-agent-platform/resources/locations.",
+    "status": "NOT_FOUND"
+  }
+}

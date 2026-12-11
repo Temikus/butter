@@ -2,13 +2,18 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -35,6 +40,7 @@ import (
 	"github.com/temikus/butter/internal/provider/openrouter"
 	"github.com/temikus/butter/internal/provider/perplexity"
 	"github.com/temikus/butter/internal/provider/together"
+	"github.com/temikus/butter/internal/provider/vertex"
 	"github.com/temikus/butter/internal/proxy"
 	"github.com/temikus/butter/internal/transport"
 	"github.com/temikus/butter/internal/version"
@@ -65,52 +71,10 @@ func main() { //nolint:gocyclo // composition root: wires config, providers, plu
 
 	httpClient := provider.NewHTTPClient(cfg.Server.WriteTimeout)
 
-	// Register configured providers.
-	for name, provCfg := range cfg.Providers {
-		switch name {
-		case "openrouter":
-			registry.Register(openrouter.New(provCfg.BaseURL, httpClient))
-		case "openai":
-			registry.Register(openai.New(provCfg.BaseURL, httpClient))
-		case "anthropic":
-			registry.Register(anthropic.New(provCfg.BaseURL, httpClient))
-		case "groq":
-			registry.Register(groq.New(provCfg.BaseURL, httpClient))
-		case "mistral":
-			registry.Register(mistral.New(provCfg.BaseURL, httpClient))
-		case "together":
-			registry.Register(together.New(provCfg.BaseURL, httpClient))
-		case "fireworks":
-			registry.Register(fireworks.New(provCfg.BaseURL, httpClient))
-		case "gemini":
-			registry.Register(gemini.New(provCfg.BaseURL, httpClient))
-		case "bedrock":
-			opts := []func(*awsconfig.LoadOptions) error{}
-			if provCfg.Region != "" {
-				opts = append(opts, awsconfig.WithRegion(provCfg.Region))
-			}
-			if provCfg.AWSProfile != "" {
-				opts = append(opts, awsconfig.WithSharedConfigProfile(provCfg.AWSProfile))
-			}
-			awsCfg, err := awsconfig.LoadDefaultConfig(context.Background(), opts...)
-			if err != nil {
-				logger.Error("failed to load AWS config for bedrock", "error", err)
-				os.Exit(1)
-			}
-			registry.Register(bedrock.New(awsCfg, provCfg.ModelMap))
-		case "perplexity":
-			registry.Register(perplexity.New(provCfg.BaseURL, httpClient))
-		default:
-			if strings.HasPrefix(name, "azureopenai") {
-				if provCfg.APIVersion == "" {
-					logger.Error("azureopenai requires api_version in config", "provider", name)
-					os.Exit(1)
-				}
-				registry.Register(azureopenai.New(name, provCfg.BaseURL, provCfg.APIVersion, httpClient))
-			} else {
-				logger.Warn("unknown provider, skipping", "provider", name)
-			}
-		}
+	providerClosers, err := registerProviders(registry, cfg.Providers, httpClient, logger)
+	if err != nil {
+		logger.Error("failed to configure providers", "error", err)
+		os.Exit(1)
 	}
 
 	// Plugin system.
@@ -288,5 +252,194 @@ func main() { //nolint:gocyclo // composition root: wires config, providers, plu
 	}
 
 	pluginMgr.CloseAll()
+	for _, c := range providerClosers {
+		_ = c.Close()
+	}
 	fmt.Println("butter stopped")
+}
+
+// registerProviders builds every configured provider. It returns the ones
+// holding background work, for Close at shutdown. On error it registers no
+// vertex provider and has closed the ones it built.
+func registerProviders(registry *provider.Registry, providers map[string]config.ProviderConfig, httpClient *http.Client, logger *slog.Logger) ([]io.Closer, error) {
+	// vertex.New waits up to 10s for a first token, so start every vertex
+	// build now and wait once, after the other providers.
+	waitVertex := startVertexBuilds(providers, httpClient, logger)
+	errs := []error{registerOthers(registry, providers, httpClient, logger)}
+	builds := waitVertex()
+	closers := make([]io.Closer, 0, len(builds))
+	for _, b := range builds {
+		if b.err != nil {
+			errs = append(errs, b.err)
+			continue
+		}
+		closers = append(closers, b.p)
+	}
+	if err := errors.Join(errs...); err != nil {
+		for _, c := range closers {
+			_ = c.Close()
+		}
+		return nil, err
+	}
+	for _, b := range builds {
+		registry.Register(b.p)
+	}
+	return closers, nil
+}
+
+type vertexBuild struct {
+	p   *vertex.Provider
+	err error
+}
+
+// startVertexBuilds runs newVertexProvider for every vertex entry at once.
+// The returned func waits for all of them and gives results in name order.
+func startVertexBuilds(providers map[string]config.ProviderConfig, httpClient *http.Client, logger *slog.Logger) func() []vertexBuild {
+	var names []string
+	for name, provCfg := range providers {
+		if providerType(name, provCfg) == "vertex" {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	builds := make([]vertexBuild, len(names))
+	var wg sync.WaitGroup
+	for i, name := range names {
+		provCfg := providers[name]
+		wg.Go(func() {
+			builds[i].p, builds[i].err = newVertexProvider(name, provCfg, httpClient, logger)
+		})
+	}
+	return func() []vertexBuild {
+		wg.Wait()
+		return builds
+	}
+}
+
+// registerOthers registers every provider but vertex, which
+// startVertexBuilds builds.
+func registerOthers(registry *provider.Registry, providers map[string]config.ProviderConfig, httpClient *http.Client, logger *slog.Logger) error { //nolint:gocyclo // one case per provider type
+	for name, provCfg := range providers {
+		typ := providerType(name, provCfg)
+		// These providers report a fixed Name(), which is their registry key.
+		if fixedNameProviders[typ] && name != typ {
+			return fmt.Errorf("provider %q: type %q must be named %q", name, typ, typ)
+		}
+		switch typ {
+		case "openrouter":
+			registry.Register(openrouter.New(provCfg.BaseURL, httpClient))
+		case "openai":
+			registry.Register(openai.New(provCfg.BaseURL, httpClient))
+		case "anthropic":
+			registry.Register(anthropic.New(provCfg.BaseURL, httpClient))
+		case "groq":
+			registry.Register(groq.New(provCfg.BaseURL, httpClient))
+		case "mistral":
+			registry.Register(mistral.New(provCfg.BaseURL, httpClient))
+		case "together":
+			registry.Register(together.New(provCfg.BaseURL, httpClient))
+		case "fireworks":
+			registry.Register(fireworks.New(provCfg.BaseURL, httpClient))
+		case "gemini":
+			registry.Register(gemini.New(provCfg.BaseURL, httpClient))
+		case "perplexity":
+			registry.Register(perplexity.New(provCfg.BaseURL, httpClient))
+		case "bedrock":
+			opts := []func(*awsconfig.LoadOptions) error{}
+			if provCfg.Region != "" {
+				opts = append(opts, awsconfig.WithRegion(provCfg.Region))
+			}
+			if provCfg.AWSProfile != "" {
+				opts = append(opts, awsconfig.WithSharedConfigProfile(provCfg.AWSProfile))
+			}
+			awsCfg, err := awsconfig.LoadDefaultConfig(context.Background(), opts...)
+			if err != nil {
+				return fmt.Errorf("provider %q: loading AWS config: %w", name, err)
+			}
+			registry.Register(bedrock.New(awsCfg, provCfg.ModelMap))
+		case "azureopenai":
+			if provCfg.APIVersion == "" {
+				return fmt.Errorf("provider %q: azureopenai requires api_version", name)
+			}
+			registry.Register(azureopenai.New(name, provCfg.BaseURL, provCfg.APIVersion, httpClient))
+		case "vertex": // built by startVertexBuilds
+		default:
+			if provCfg.Type != "" {
+				return fmt.Errorf("provider %q: unknown type %q", name, provCfg.Type)
+			}
+			logger.Warn("unknown provider, skipping", "provider", name)
+		}
+	}
+	return nil
+}
+
+var fixedNameProviders = map[string]bool{
+	"openrouter": true, "openai": true, "anthropic": true, "groq": true, "mistral": true,
+	"together": true, "fireworks": true, "gemini": true, "perplexity": true, "bedrock": true,
+}
+
+// providerType is the configured type, or for configs without one the
+// provider name, with any azureopenai* name meaning azureopenai.
+func providerType(name string, provCfg config.ProviderConfig) string {
+	if provCfg.Type != "" {
+		return provCfg.Type
+	}
+	if strings.HasPrefix(name, "azureopenai") {
+		return "azureopenai"
+	}
+	return name
+}
+
+// newVertexProvider maps a config entry to vertex.Config. vertex.New checks
+// the rest and fetches the first token (up to 10s; a failure is logged).
+func newVertexProvider(name string, provCfg config.ProviderConfig, httpClient *http.Client, logger *slog.Logger) (*vertex.Provider, error) {
+	if len(provCfg.ModelMap) > 0 {
+		return nil, fmt.Errorf("vertex provider %q: model_map is not supported; list aliases under models", name)
+	}
+	if provCfg.CredentialMode == "passthrough" {
+		return nil, fmt.Errorf("vertex provider %q: credential_mode passthrough is not supported", name)
+	}
+	if len(provCfg.Keys) > 0 {
+		return nil, fmt.Errorf("vertex provider %q: keys are not supported; the service-account credential authenticates", name)
+	}
+	safety, err := safetyJSON(provCfg.SafetySettings)
+	if err != nil {
+		return nil, fmt.Errorf("vertex provider %q: safety_settings: %w", name, err)
+	}
+	models := make(map[string]vertex.ModelConfig, len(provCfg.Models))
+	for alias, m := range provCfg.Models {
+		ms, err := safetyJSON(m.SafetySettings)
+		if err != nil {
+			return nil, fmt.Errorf("vertex provider %q: model %q: safety_settings: %w", name, alias, err)
+		}
+		models[alias] = vertex.ModelConfig{
+			ID:                 m.ID,
+			Region:             m.Region,
+			SafetySettings:     ms,
+			SafetySettingsMode: m.SafetySettingsMode,
+			DropParams:         m.DropParams,
+		}
+	}
+	return vertex.New(vertex.Config{
+		Name:                name,
+		Project:             provCfg.Project,
+		CredentialsEnv:      provCfg.CredentialsEnv,
+		CredentialsFile:     provCfg.CredentialsFile,
+		Region:              provCfg.Region,
+		BaseURL:             provCfg.BaseURL,
+		Models:              models,
+		SafetySettings:      safety,
+		SafetySettingsMode:  provCfg.SafetySettingsMode,
+		DropParams:          provCfg.DropParams,
+		AllowUnlistedModels: provCfg.AllowUnlistedModels,
+		Logger:              logger,
+	}, httpClient)
+}
+
+// safetyJSON keeps nil as nil (inherit) and an empty list as [] (clear).
+func safetyJSON(entries []map[string]any) (json.RawMessage, error) {
+	if entries == nil {
+		return nil, nil
+	}
+	return json.Marshal(entries)
 }

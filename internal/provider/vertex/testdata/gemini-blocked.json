@@ -1,0 +1,1 @@
+{"choices":[{"finish_reason":"content_filter","index":0,"logprobs":null}],"created":1796771998,"id":"npAYa_23DL6y29sP-sGQmAE","model":"google/gemini-2.5-flash-lite","object":"chat.completion","system_fingerprint":"","usage":{"completion_tokens":172,"extra_properties":{"google":{"traffic_type":"ON_DEMAND"}},"prompt_tokens":117,"total_tokens":289}}

@@ -94,6 +94,38 @@ providers:
   #   #   api_version: "2024-10-21"
   #   #   keys: [...]
 
+  # Google Cloud Vertex AI. One entry is one (GCP project, service account)
+  # pair; any name works with type: vertex. Clients call the aliases under
+  # models; an unlisted model name is refused unless allow_unlisted_models.
+  # vertex-team-a:
+  #   type: vertex
+  #   project: "${GCP_PROJECT_TEAM_A}"
+  #   credentials_env: GCP_SA_TEAM_A        # the variable's name, not its value; it holds SA JSON or a path
+  #   # credentials_file: /etc/butter/team-a-sa.json   # or a file; set exactly one
+  #   region: global                        # default location: global, us, eu or a region
+  #   # keys, model_map and credential_mode: passthrough are not supported for vertex
+  #   models:
+  #     gemini-flash-team-a:
+  #       id: gemini-3.5-flash
+  #       safety_settings:                  # default; a request's own settings win
+  #         - {category: HARM_CATEGORY_HARASSMENT, method: SEVERITY, threshold: BLOCK_LOW_AND_ABOVE}
+  #       # safety_settings_mode: enforce   # "default" | "enforce" (config always wins)
+  #     claude-sonnet-team-a:
+  #       id: claude-sonnet-4-6             # or publisher/model, e.g. anthropic/claude-sonnet-4-6
+  #       region: us-east5                  # per-alias location overrides the default
+  #
+  # vertex-fallbacks:                       # a second project serving the same aliases
+  #   type: vertex
+  #   project: "${GCP_PROJECT_FALLBACKS}"
+  #   credentials_env: GCP_SA_FALLBACKS
+  #   region: global
+  #   models:
+  #     gemini-flash-team-a:
+  #       id: gemini-3.5-flash
+  #       safety_settings:                  # same default on every leg of the route
+  #         - {category: HARM_CATEGORY_HARASSMENT, method: SEVERITY, threshold: BLOCK_LOW_AND_ABOVE}
+  #     claude-sonnet-team-a: {id: claude-sonnet-4-6, region: us-east5}
+
 routing:
   default_provider: openrouter
 
@@ -110,6 +142,12 @@ routing:
     "claude-haiku-4-5-20251001":
       providers: [anthropic, openrouter]
       strategy: priority
+    # Vertex aliases: each provider maps the alias to its own upstream model,
+    # so failover moves the call to the next project.
+    # "gemini-flash-team-a":
+    #   providers: [vertex-team-a, vertex-fallbacks]
+    # "claude-sonnet-team-a":
+    #   providers: [vertex-team-a, vertex-fallbacks]
 
   failover:
     enabled: true
