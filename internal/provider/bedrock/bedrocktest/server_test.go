@@ -239,3 +239,27 @@ func TestSetHandlerAndStopLogging(t *testing.T) {
 		t.Errorf("calls = %d, want 1 (logging stopped after the first)", n)
 	}
 }
+
+// Neither the handler nor a Calls caller can change a recorded call.
+func TestCallsAreCopies(t *testing.T) {
+	s := bedrocktest.New(t, func(c bedrocktest.Call) bedrocktest.Reply {
+		c.Header.Set("X-Test", "handler")
+		c.Body[0] = 'h'
+		return bedrocktest.Error(http.StatusBadRequest, "ValidationException", "no")
+	})
+	_, _ = client(s, "us-east-1").Converse(context.Background(), &bedrockruntime.ConverseInput{ModelId: aws.String("m")})
+	got := s.Calls()
+	if len(got) != 1 {
+		t.Fatalf("calls = %d, want 1", len(got))
+	}
+	want := string(got[0].Body)
+	if got[0].Header.Get("X-Test") != "" || want[0] == 'h' {
+		t.Fatalf("handler changed the recorded call: %v %q", got[0].Header, want)
+	}
+	got[0].Header.Set("X-Test", "caller")
+	got[0].Body[0] = 'c'
+	again := s.Calls()[0]
+	if again.Header.Get("X-Test") != "" || string(again.Body) != want {
+		t.Errorf("caller changed the recorded call: %v %q", again.Header, again.Body)
+	}
+}

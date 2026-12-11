@@ -602,8 +602,12 @@ func TestEmbeddingsTitanCanceled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	input, _ := titanInputs(titanConcurrency + 2)
-	if _, err := p.Embeddings(ctx, &provider.EmbeddingRequest{Model: "titan", RawBody: []byte(`{"input":` + input + `}`)}); err == nil {
-		t.Fatal("canceled request succeeded")
+	_, err := p.Embeddings(ctx, &provider.EmbeddingRequest{Model: "titan", RawBody: []byte(`{"input":` + input + `}`)})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if got := len(s.Calls()); got != 0 {
+		t.Errorf("upstream calls = %d, want 0", got)
 	}
 }
 

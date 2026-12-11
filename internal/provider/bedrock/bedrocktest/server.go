@@ -102,7 +102,17 @@ func (s *Server) SetHandler(h Handler) {
 func (s *Server) Calls() []Call {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return append([]Call(nil), s.calls...)
+	out := make([]Call, len(s.calls))
+	for i, c := range s.calls {
+		out[i] = c.clone()
+	}
+	return out
+}
+
+func (c Call) clone() Call {
+	c.Header = c.Header.Clone()
+	c.Body = bytes.Clone(c.Body)
+	return c
 }
 
 // StopLogging stops recording calls, so benchmarks do not grow memory.
@@ -133,7 +143,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 
 	s.mu.Lock()
 	if !s.noLog {
-		s.calls = append(s.calls, c)
+		s.calls = append(s.calls, c.clone()) // the handler gets c and may change it
 	}
 	h := s.handler
 	s.mu.Unlock()
