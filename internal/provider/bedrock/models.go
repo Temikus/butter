@@ -117,12 +117,51 @@ func isVendor(s string) bool {
 	return s == "anthropic" || s == "amazon" || s == "cohere"
 }
 
+// adaptiveClaude reports whether id names Claude 4.6 or later, which
+// takes adaptive thinking and an effort level; older Claude takes a
+// thinking budget. An ID it cannot read counts as older.
+func adaptiveClaude(id string) bool {
+	if detectFamily(id) != familyClaude {
+		return false
+	}
+	_, name, _ := strings.Cut(id, "anthropic.claude-")
+	tokens := strings.Split(name, "-")
+	if len(tokens) < 2 || tokens[0] == "" || isDigit(tokens[0][0]) {
+		return false // claude-3-7-sonnet-... or claude-instant-v1
+	}
+	major, ok := versionNumber(tokens[1])
+	if !ok {
+		return false
+	}
+	minor := 0
+	if len(tokens) > 2 {
+		minor, _ = versionNumber(tokens[2])
+	}
+	return major > 4 || major == 4 && minor >= 6
+}
+
+// versionNumber reads a one- or two-digit version token. Dates and
+// suffixes such as "v1:0" are not versions.
+func versionNumber(s string) (int, bool) {
+	if len(s) == 0 || len(s) > 2 || !isDigit(s[0]) || !isDigit(s[len(s)-1]) {
+		return 0, false
+	}
+	n := int(s[0] - '0')
+	if len(s) == 2 {
+		n = n*10 + int(s[1]-'0')
+	}
+	return n, true
+}
+
+func isDigit(c byte) bool { return c >= '0' && c <= '9' }
+
 // model is a resolved alias. Listed models are built once in NewFromConfig
 // and shared; do not modify one.
 type model struct {
 	alias      string // client-facing name
 	modelID    string // sent as modelId: InferenceProfile, else ID
 	family     family
+	adaptive   bool // Claude 4.6 or later, read from ID (not the profile)
 	region     string
 	client     *bedrockruntime.Client // the region's shared client
 	dropParams []string
@@ -148,6 +187,7 @@ func (p *Provider) resolveModel(name string) (*model, error) {
 	}
 	m := p.unlistedDefaults
 	m.alias, m.modelID, m.family, m.unlisted = name, name, detectFamily(name), true
+	m.adaptive = adaptiveClaude(name)
 	m.dropParams = slices.Clone(m.dropParams)
 	return &m, nil
 }
@@ -192,6 +232,7 @@ func (p *Provider) buildModel(awsCfg aws.Config, alias string, mc ModelConfig) (
 	}
 	m := p.unlistedDefaults
 	m.alias, m.modelID, m.family = alias, mc.ID, detectFamily(mc.ID)
+	m.adaptive = adaptiveClaude(mc.ID)
 	if mc.InferenceProfile != "" {
 		m.modelID = mc.InferenceProfile
 	}

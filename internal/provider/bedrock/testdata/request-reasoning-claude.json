@@ -1,0 +1,31 @@
+{
+  "alias": {"id": "us.anthropic.claude-sonnet-5-5"},
+  "openai": {
+    "model": "m",
+    "reasoning_effort": "high",
+    "thinking": {"type": "enabled", "budget_tokens": 2048},
+    "messages": [
+      {"role": "user", "content": "Why is the sky blue?"},
+      {"role": "assistant", "content": "Rayleigh scattering.", "reasoning_content": "Let me think",
+       "thinking_blocks": [
+         {"type": "thinking", "thinking": "Let me think", "signature": "sig1", "index": 0},
+         {"type": "redacted_thinking", "data": "ZW5jcnlwdGVk"}
+       ]},
+      {"role": "user", "content": "More detail."}
+    ]
+  },
+  "include_usage": false,
+  "converse": {
+    "outputConfig": {"effort": "high"},
+    "additionalModelRequestFields": {"thinking": {"type": "enabled", "budget_tokens": 2048}},
+    "messages": [
+      {"role": "user", "content": [{"text": "Why is the sky blue?"}]},
+      {"role": "assistant", "content": [
+        {"reasoningContent": {"reasoningText": {"text": "Let me think", "signature": "sig1"}}},
+        {"reasoningContent": {"redactedContent": "ZW5jcnlwdGVk"}},
+        {"text": "Rayleigh scattering."}
+      ]},
+      {"role": "user", "content": [{"text": "More detail."}]}
+    ]
+  }
+}

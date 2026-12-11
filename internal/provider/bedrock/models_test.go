@@ -42,6 +42,59 @@ func TestDetectFamily(t *testing.T) {
 	}
 }
 
+func TestAdaptiveClaude(t *testing.T) {
+	tests := []struct {
+		id   string
+		want bool
+	}{
+		{"anthropic.claude-3-7-sonnet-20250219-v1:0", false},
+		{"anthropic.claude-sonnet-4-20250514-v1:0", false},
+		{"us.anthropic.claude-opus-4-1-20250805-v1:0", false},
+		{"global.anthropic.claude-sonnet-4-5-20250929-v1:0", false},
+		{"anthropic.claude-opus-4-6-v1", true},
+		{"us.anthropic.claude-sonnet-5-5", true},
+		{"anthropic.claude-sonnet-5", true},
+		{"arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-haiku-4-5-20251001-v1:0", false},
+		{"arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-opus-4-7", true},
+		{"anthropic.claude-instant-v1", false},
+		{"anthropic.claude-v2:1", false},
+		{"anthropic.claude-4-20250101", false},
+		{"anthropic.claude--5", false},
+		{"anthropic.claude-", false},
+		{"amazon.nova-2-lite-v1:0", false},
+		{testProfileARN, false},
+		{"", false},
+	}
+	for _, tt := range tests {
+		if got := adaptiveClaude(tt.id); got != tt.want {
+			t.Errorf("adaptiveClaude(%q) = %v, want %v", tt.id, got, tt.want)
+		}
+	}
+}
+
+func TestAdaptiveFromAliasID(t *testing.T) {
+	p, err := NewFromConfig(Config{
+		Region:              "us-west-2",
+		AllowUnlistedModels: true,
+		Models: map[string]ModelConfig{
+			"new": {ID: "us.anthropic.claude-sonnet-5-5", InferenceProfile: testProfileARN},
+			"old": {ID: "us.anthropic.claude-sonnet-4-5-20250929-v1:0", InferenceProfile: "us.anthropic.claude-sonnet-5-5"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]bool{"new": true, "old": false, "anthropic.claude-opus-5-5": true, "anthropic.claude-3-haiku-20240307-v1:0": false} {
+		m, err := p.resolveModel(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.adaptive != want {
+			t.Errorf("%s: adaptive = %v, want %v", name, m.adaptive, want)
+		}
+	}
+}
+
 func testConfig() Config {
 	return Config{
 		AWS:        aws.Config{Region: "us-east-1"},

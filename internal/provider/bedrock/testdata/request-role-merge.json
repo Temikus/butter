@@ -1,0 +1,26 @@
+{
+  "alias": {"id": "us.anthropic.claude-sonnet-5-5"},
+  "openai": {
+    "model": "m",
+    "messages": [
+      {"role": "user", "content": "a"},
+      {"role": "user", "content": [{"type": "text", "text": "b"}]},
+      {"role": "assistant", "content": "c"},
+      {"role": "assistant", "content": [{"type": "text", "text": "d"}]},
+      {"role": "system", "content": "late system"},
+      {"role": "user", "content": "e"}
+    ],
+    "max_tokens": 100,
+    "stop": ["x", "y"]
+  },
+  "include_usage": false,
+  "converse": {
+    "system": [{"text": "late system"}],
+    "messages": [
+      {"role": "user", "content": [{"text": "a"}, {"text": "b"}]},
+      {"role": "assistant", "content": [{"text": "c"}, {"text": "d"}]},
+      {"role": "user", "content": [{"text": "e"}]}
+    ],
+    "inferenceConfig": {"maxTokens": 100, "stopSequences": ["x", "y"]}
+  }
+}

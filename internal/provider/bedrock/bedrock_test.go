@@ -383,11 +383,11 @@ func TestChatAndEmbeddingsStubs(t *testing.T) {
 	}
 
 	chat := &provider.ChatRequest{Model: "nova", RawBody: []byte(`{"model":"nova","messages":[]}`)}
-	if _, err := p.ChatCompletion(ctx, chat); status(err) != http.StatusNotImplemented {
-		t.Errorf("ChatCompletion: %v, want 501", err)
+	if _, err := p.ChatCompletion(ctx, chat); status(err) != http.StatusBadRequest {
+		t.Errorf("ChatCompletion: %v, want 400", err)
 	}
-	if _, err := p.ChatCompletionStream(ctx, chat); status(err) != http.StatusNotImplemented {
-		t.Errorf("ChatCompletionStream: %v, want 501", err)
+	if _, err := p.ChatCompletionStream(ctx, chat); status(err) != http.StatusBadRequest {
+		t.Errorf("ChatCompletionStream: %v, want 400", err)
 	}
 	if _, err := p.Embeddings(ctx, &provider.EmbeddingRequest{Model: "nova"}); status(err) != http.StatusNotImplemented {
 		t.Errorf("Embeddings: %v, want 501", err)

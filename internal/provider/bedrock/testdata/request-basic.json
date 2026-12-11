@@ -1,0 +1,34 @@
+{
+  "alias": {"id": "amazon.nova-2-lite-v1:0"},
+  "openai": {
+    "model": "m",
+    "provider": "bedrock",
+    "user": "u1",
+    "metadata": {"k": "v"},
+    "store": false,
+    "n": 1,
+    "stream": true,
+    "stream_options": {"include_usage": true},
+    "messages": [
+      {"role": "system", "content": "You are terse."},
+      {"role": "developer", "content": [{"type": "text", "text": "Answer in English."}]},
+      {"role": "user", "content": "Hi"},
+      {"role": "assistant", "content": "Hello."},
+      {"role": "user", "content": [{"type": "text", "text": "Name a colour."}, {"type": "text", "text": "One word."}]}
+    ],
+    "max_completion_tokens": 256,
+    "temperature": 0.5,
+    "top_p": 0.9,
+    "stop": "END"
+  },
+  "include_usage": true,
+  "converse": {
+    "system": [{"text": "You are terse."}, {"text": "Answer in English."}],
+    "messages": [
+      {"role": "user", "content": [{"text": "Hi"}]},
+      {"role": "assistant", "content": [{"text": "Hello."}]},
+      {"role": "user", "content": [{"text": "Name a colour."}, {"text": "One word."}]}
+    ],
+    "inferenceConfig": {"maxTokens": 256, "temperature": 0.5, "topP": 0.9, "stopSequences": ["END"]}
+  }
+}

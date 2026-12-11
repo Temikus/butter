@@ -1,0 +1,38 @@
+{
+  "alias": {"id": "us.anthropic.claude-sonnet-5-5"},
+  "openai": {
+    "model": "m",
+    "messages": [{"role": "user", "content": "Pick a colour."}],
+    "response_format": {
+      "type": "json_schema",
+      "json_schema": {
+        "name": "colour",
+        "description": "A colour",
+        "strict": true,
+        "schema": {
+          "type": "object",
+          "properties": {
+            "name": {"type": "string"},
+            "shade": {"type": "object", "properties": {"hex": {"type": "string"}}}
+          },
+          "required": ["name"],
+          "additionalProperties": false
+        }
+      }
+    }
+  },
+  "include_usage": false,
+  "converse": {
+    "messages": [{"role": "user", "content": [{"text": "Pick a colour."}]}],
+    "outputConfig": {
+      "textFormat": {
+        "type": "json_schema",
+        "structure": {"jsonSchema": {
+          "name": "colour",
+          "description": "A colour",
+          "schema": "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"shade\":{\"type\":\"object\",\"properties\":{\"hex\":{\"type\":\"string\"}},\"additionalProperties\":false}},\"required\":[\"name\"],\"additionalProperties\":false}"
+        }}
+      }
+    }
+  }
+}
