@@ -30,6 +30,7 @@ jobs:
         with:
           go-version: ${{ matrix.go-version }}
           go-version-file: ${{ matrix.go-version-file }}
+          check-latest: true
 
       - name: Build
         run: go build $(go list ./... | grep -v '/plugins/')
@@ -51,6 +52,7 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version: "1.27"
+          check-latest: true
 
       - name: golangci-lint
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
@@ -66,6 +68,9 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version: "1.27"
+          # Without this, the runner's cached 1.27.x satisfies "1.27" and a
+          # patch release with stdlib security fixes is never used.
+          check-latest: true
 
       - name: govulncheck
         run: |
