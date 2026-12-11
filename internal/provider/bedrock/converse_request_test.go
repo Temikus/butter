@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -411,6 +412,17 @@ func strconvQuote(s string) string {
 func TestDecodeErrorNilAllocs(t *testing.T) {
 	if n := testing.AllocsPerRun(100, func() { _ = decodeError("k", nil) }); n != 0 {
 		t.Errorf("decodeError(nil) allocs = %v, want 0", n)
+	}
+}
+
+// A truncated value is io.EOF under encoding/json v1 and
+// io.ErrUnexpectedEOF under v2; both are a malformed body.
+func TestDecodeErrorTruncated(t *testing.T) {
+	for _, in := range []error{io.EOF, io.ErrUnexpectedEOF} {
+		var pe *provider.ProviderError
+		if err := decodeError("model", in); !errors.As(err, &pe) || !strings.Contains(pe.Message, "invalid request body") {
+			t.Errorf("decodeError(%v) = %v, want invalid request body", in, err)
+		}
 	}
 }
 

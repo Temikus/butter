@@ -373,7 +373,7 @@ func decodeError(key string, err error) error {
 	switch {
 	case errors.As(err, &pe):
 		return pe
-	case errors.As(err, &syntax), errors.Is(err, io.ErrUnexpectedEOF):
+	case errors.As(err, &syntax), errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, io.EOF):
 		return invalidBody(err)
 	}
 	return badRequest(fmt.Sprintf("invalid %q: %v", key, err))
