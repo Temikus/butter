@@ -243,17 +243,23 @@ func awsError(err error) error {
 	return &provider.ProviderError{StatusCode: errorStatusCode(err), Message: err.Error()}
 }
 
-// errorStatusCode extracts an HTTP status code from an AWS SDK error.
-// Returns 502 as a generic proxy error if the status code can't be determined.
+// errorStatusCode extracts an HTTP status code from an AWS SDK error: the
+// upstream's error status, else 504 for a timeout and 502 for the rest.
 func errorStatusCode(err error) int {
 	// AWS SDK errors implement smithy.APIError wrapping an HTTP response.
 	type httpErr interface {
 		HTTPStatusCode() int
 	}
-	// A transport failure (dial refused, reset) reports status 0.
 	var he httpErr
-	if errors.As(err, &he) && he.HTTPStatusCode() >= 100 {
+	if errors.As(err, &he) && he.HTTPStatusCode() >= 400 {
 		return he.HTTPStatusCode()
 	}
-	return 502
+	// No error status: a transport failure (status 0) or a failure after a
+	// 2xx/3xx reply (bad JSON, a stalled body). Passing 200 on would send
+	// the client a success and skip failover.
+	var te interface{ Timeout() bool }
+	if errors.As(err, &te) && te.Timeout() {
+		return http.StatusGatewayTimeout // includes the shared client's idle timeout
+	}
+	return http.StatusBadGateway
 }

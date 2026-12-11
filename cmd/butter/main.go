@@ -18,6 +18,7 @@ import (
 	"time"
 
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/smithy-go/logging"
 
 	"github.com/temikus/butter/internal/appkey"
 	"github.com/temikus/butter/internal/cache"
@@ -496,7 +497,10 @@ func newBedrockProvider(name string, provCfg config.ProviderConfig, httpClient *
 		}
 	}
 
-	opts := []func(*awsconfig.LoadOptions) error{awsconfig.WithHTTPClient(httpClient)}
+	opts := []func(*awsconfig.LoadOptions) error{
+		awsconfig.WithHTTPClient(httpClient),
+		awsconfig.WithLogger(sdkLogger(logger, name)),
+	}
 	if provCfg.Region != "" {
 		opts = append(opts, awsconfig.WithRegion(provCfg.Region))
 	}
@@ -523,6 +527,18 @@ func newBedrockProvider(name string, provCfg config.ProviderConfig, httpClient *
 		return nil, fmt.Errorf("bedrock provider %q: %w", name, err)
 	}
 	return p, nil
+}
+
+// sdkLogger sends AWS SDK log lines to slog instead of stderr: SDK
+// warnings stay warnings, everything else is debug.
+func sdkLogger(logger *slog.Logger, name string) logging.Logger {
+	return logging.LoggerFunc(func(c logging.Classification, format string, v ...any) {
+		level := slog.LevelDebug
+		if c == logging.Warn {
+			level = slog.LevelWarn
+		}
+		logger.Log(context.Background(), level, fmt.Sprintf(format, v...), "provider", name, "source", "aws-sdk")
+	})
 }
 
 // checkBedrockProviderKeys rejects provider-level keys Bedrock does not use,

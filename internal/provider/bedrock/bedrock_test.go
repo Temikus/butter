@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime"
@@ -254,6 +255,11 @@ type mockHTTPError struct {
 func (e *mockHTTPError) Error() string       { return "mock error" }
 func (e *mockHTTPError) HTTPStatusCode() int { return e.code }
 
+// mockTimeoutError is an SDK error with a status whose cause timed out.
+type mockTimeoutError struct{ mockHTTPError }
+
+func (e *mockTimeoutError) Timeout() bool { return true }
+
 func TestErrorStatusCode(t *testing.T) {
 	tests := []struct {
 		name string
@@ -262,9 +268,16 @@ func TestErrorStatusCode(t *testing.T) {
 	}{
 		{"aws error with status", &mockHTTPError{code: 429}, 429},
 		{"aws error 503", &mockHTTPError{code: 503}, 503},
+		{"aws error 400", &mockHTTPError{code: 400}, 400},
 		// A transport failure carries status 0; WriteHeader(0) would panic.
 		{"transport failure", &mockHTTPError{code: 0}, 502},
 		{"below 100", &mockHTTPError{code: 99}, 502},
+		// A failure after a 200 (bad JSON, a stalled body) is not a success.
+		{"after 200", &mockHTTPError{code: 200}, 502},
+		{"after 304", &mockHTTPError{code: 304}, 502},
+		{"timeout after 200", &mockTimeoutError{mockHTTPError{code: 200}}, 504},
+		{"timeout, no response", &mockTimeoutError{mockHTTPError{code: 0}}, 504},
+		{"timeout keeps an error status", &mockTimeoutError{mockHTTPError{code: 503}}, 503},
 		{"generic error without status", &provider.ProviderError{Message: "test"}, 502},
 		{"plain error", fmt.Errorf("plain"), 502},
 	}
@@ -275,6 +288,51 @@ func TestErrorStatusCode(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A call that fails after the upstream answered 200 gets a 5xx, so the
+// transport does not send 200 and failover can retry it.
+func TestErrorAfterOK(t *testing.T) {
+	const idle = 200 * time.Millisecond
+	stall := func(body string) bedrocktest.Reply { return bedrocktest.Reply{Body: []byte(body), Stall: true} }
+	tests := []struct {
+		name  string
+		reply bedrocktest.Reply
+		call  func(*Provider) error
+		want  int
+	}{
+		{"messages stall", stall(`{"id":`), messagesCall, http.StatusGatewayTimeout},
+		{"chat stall", stall(`{"output":`), chatCall, http.StatusGatewayTimeout},
+		{"chat bad JSON", bedrocktest.JSON(`{"output":`), chatCall, http.StatusBadGateway},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := bedrocktest.New(t, func(bedrocktest.Call) bedrocktest.Reply { return tt.reply })
+			cfg := s.AWSConfig("us-east-1")
+			cfg.HTTPClient = provider.NewHTTPClient(idle)
+			p, err := NewFromConfig(Config{AWS: cfg, Models: map[string]ModelConfig{"claude": {ID: "us.anthropic.claude-sonnet-5-5"}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var pe *provider.ProviderError
+			if err := tt.call(p); !errors.As(err, &pe) || pe.StatusCode != tt.want {
+				t.Fatalf("error = %v, want a ProviderError with status %d", err, tt.want)
+			}
+		})
+	}
+}
+
+func messagesCall(p *Provider) error {
+	_, err := p.HandleAnthropicNative(context.Background(), []byte(`{"model":"claude","max_tokens":8,"messages":[]}`), http.Header{})
+	return err
+}
+
+func chatCall(p *Provider) error {
+	_, err := p.ChatCompletion(context.Background(), &provider.ChatRequest{
+		Model:   "claude",
+		RawBody: []byte(`{"model":"claude","messages":[{"role":"user","content":"hi"}]}`),
+	})
+	return err
 }
 
 // Verify that the Provider implements AnthropicNativeHandler at compile time.

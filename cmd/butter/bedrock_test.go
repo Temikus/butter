@@ -3,17 +3,20 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/temikus/butter/internal/config"
 	"github.com/temikus/butter/internal/provider"
 	"github.com/temikus/butter/internal/provider/bedrock/bedrocktest"
+	"github.com/temikus/butter/internal/proxy"
 )
 
 const messageReply = `{"id":"msg_1","type":"message","role":"assistant","content":[],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`
@@ -339,13 +342,32 @@ func TestBedrockCacheConfigFailures(t *testing.T) {
 	}
 }
 
+// syncBuffer is a bytes.Buffer safe for the SDK's log calls from other
+// goroutines.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
 // idle is the upstream idle timeout in the stall tests.
 const idle = 200 * time.Millisecond
 
 // stalledBedrock registers bedrock against a mock that sends headers and a
 // partial body (or one stream event), then stalls. maxAttempts sets the
-// SDK's AWS_MAX_ATTEMPTS.
-func stalledBedrock(t *testing.T, maxAttempts string) (*bedrocktest.Server, provider.Provider) {
+// SDK's AWS_MAX_ATTEMPTS; startup and SDK logs go to logOut.
+func stalledBedrock(t *testing.T, maxAttempts string, logOut io.Writer) (*bedrocktest.Server, provider.Provider) {
 	t.Helper()
 	s := bedrockEnv(t)
 	t.Setenv("AWS_MAX_ATTEMPTS", maxAttempts)
@@ -368,7 +390,7 @@ providers:
 		t.Fatalf("config.Load: %v", err)
 	}
 	registry := provider.NewRegistry()
-	if _, err := registerProviders(registry, cfg.Providers, provider.NewHTTPClient(idle), slog.New(slog.DiscardHandler)); err != nil {
+	if _, err := registerProviders(registry, cfg.Providers, provider.NewHTTPClient(idle), slog.New(slog.NewTextHandler(logOut, nil))); err != nil {
 		t.Fatalf("registerProviders: %v", err)
 	}
 	p, err := registry.Get("bedrock")
@@ -399,13 +421,19 @@ func checkIdleError(t *testing.T, err error, start time.Time, attempts int) {
 func TestBedrockIdleTimeout(t *testing.T) {
 	messages := []byte(`{"model":"claude","max_tokens":8,"messages":[]}`)
 	t.Run("messages", func(t *testing.T) {
-		_, p := stalledBedrock(t, "1")
+		var logs syncBuffer
+		_, p := stalledBedrock(t, "1", &logs)
 		start := time.Now()
 		_, err := p.(provider.AnthropicNativeHandler).HandleAnthropicNative(context.Background(), messages, http.Header{})
 		checkIdleError(t, err, start, 1)
+		// The SDK's own warning reaches slog, at WARN, not stderr.
+		want := `level=WARN msg="failed to discard remaining HTTP response body, this may affect connection reuse: upstream idle timeout" provider=bedrock source=aws-sdk`
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("logs do not contain %s:\n%s", want, logs.String())
+		}
 	})
 	t.Run("messages stream", func(t *testing.T) {
-		_, p := stalledBedrock(t, "1")
+		_, p := stalledBedrock(t, "1", io.Discard)
 		start := time.Now()
 		resp, err := p.(provider.AnthropicNativeHandler).HandleAnthropicNative(context.Background(),
 			[]byte(`{"model":"claude","max_tokens":8,"stream":true,"messages":[]}`), http.Header{})
@@ -420,7 +448,7 @@ func TestBedrockIdleTimeout(t *testing.T) {
 		checkIdleError(t, err, start, 1)
 	})
 	t.Run("chat", func(t *testing.T) {
-		_, p := stalledBedrock(t, "1")
+		_, p := stalledBedrock(t, "1", io.Discard)
 		start := time.Now()
 		_, err := p.ChatCompletion(context.Background(), &provider.ChatRequest{
 			Model:   "claude",
@@ -430,7 +458,7 @@ func TestBedrockIdleTimeout(t *testing.T) {
 	})
 	// The SDK retryer re-sends a timed-out call over the same transport.
 	t.Run("retried", func(t *testing.T) {
-		s, p := stalledBedrock(t, "2")
+		s, p := stalledBedrock(t, "2", io.Discard)
 		start := time.Now()
 		_, err := p.(provider.AnthropicNativeHandler).HandleAnthropicNative(context.Background(), messages, http.Header{})
 		checkIdleError(t, err, start, 2)
@@ -438,6 +466,70 @@ func TestBedrockIdleTimeout(t *testing.T) {
 			t.Errorf("mock saw %d calls, want 2", n)
 		}
 	})
+}
+
+// A Bedrock call that fails after a 200 now carries a 5xx, so retry_on
+// fires on it. Before, it carried 200 and was not retried.
+func TestBedrockErrorAfterOKFailover(t *testing.T) {
+	stall := func(body string) bedrocktest.Reply { return bedrocktest.Reply{Body: []byte(body), Stall: true} }
+	chat := []byte(`{"model":"claude","messages":[{"role":"user","content":"hi"}]}`)
+	messages := []byte(`{"model":"claude","max_tokens":8,"messages":[]}`)
+	tests := []struct {
+		name     string
+		reply    bedrocktest.Reply
+		dispatch func(*proxy.Engine) error
+		status   int
+	}{
+		{"messages stall", stall(`{"id":`), func(e *proxy.Engine) error {
+			_, err := e.DispatchAnthropicNative(context.Background(), messages, http.Header{})
+			return err
+		}, http.StatusGatewayTimeout},
+		{"chat stall", stall(`{"output":`), func(e *proxy.Engine) error {
+			_, err := e.Dispatch(context.Background(), chat)
+			return err
+		}, http.StatusGatewayTimeout},
+		{"chat bad JSON", bedrocktest.JSON(`{"output":`), func(e *proxy.Engine) error {
+			_, err := e.Dispatch(context.Background(), chat)
+			return err
+		}, http.StatusBadGateway},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := bedrockEnv(t)
+			t.Setenv("AWS_MAX_ATTEMPTS", "1")
+			s.SetHandler(func(bedrocktest.Call) bedrocktest.Reply { return tt.reply })
+			cfg, err := config.Load(writeFile(t, "config.yaml", []byte(`
+providers:
+  bedrock:
+    region: us-east-1
+    models:
+      claude: {id: us.anthropic.claude-sonnet-5-5}
+routing:
+  default_provider: bedrock
+  failover:
+    enabled: true
+    max_retries: 1
+    retry_on: [502, 504]
+    backoff: {initial: 1ms, max: 1ms}
+`)))
+			if err != nil {
+				t.Fatalf("config.Load: %v", err)
+			}
+			registry := provider.NewRegistry()
+			if _, err := registerProviders(registry, cfg.Providers, provider.NewHTTPClient(idle), slog.New(slog.DiscardHandler)); err != nil {
+				t.Fatalf("registerProviders: %v", err)
+			}
+			engine := proxy.NewEngine(registry, cfg, slog.New(slog.DiscardHandler), nil)
+			err = tt.dispatch(engine)
+			var pe *provider.ProviderError
+			if !errors.As(err, &pe) || pe.StatusCode != tt.status {
+				t.Errorf("error = %v, want a ProviderError with status %d", err, tt.status)
+			}
+			if n := len(s.Calls()); n != 2 {
+				t.Errorf("mock saw %d calls, want 2 (one retry_on retry)", n)
+			}
+		})
+	}
 }
 
 func TestVertexRejectsBedrockAliasKeys(t *testing.T) {
