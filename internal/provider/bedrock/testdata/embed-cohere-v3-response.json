@@ -1,0 +1,9 @@
+{
+  "embeddings": [
+    [0.0123, -0.0456, 0.0789, -0.0012],
+    [-0.0234, 0.0567, -0.0891, 0.0034]
+  ],
+  "id": "5d4a8cd2-0e5b-4f0a-9c52-0f5a3f3b9c11",
+  "response_type": "embeddings_floats",
+  "texts": ["hello world", "this is a test"]
+}

@@ -389,9 +389,6 @@ func TestChatAndEmbeddingsStubs(t *testing.T) {
 	if _, err := p.ChatCompletionStream(ctx, chat); status(err) != http.StatusBadRequest {
 		t.Errorf("ChatCompletionStream: %v, want 400", err)
 	}
-	if _, err := p.Embeddings(ctx, &provider.EmbeddingRequest{Model: "nova"}); status(err) != http.StatusNotImplemented {
-		t.Errorf("Embeddings: %v, want 501", err)
-	}
 
 	unlisted := &provider.ChatRequest{Model: "amazon.nova-micro-v1:0"}
 	if _, err := p.ChatCompletion(ctx, unlisted); status(err) != http.StatusNotFound {
