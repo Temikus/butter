@@ -2,6 +2,7 @@ package bedrock
 
 import (
 	"errors"
+	"math"
 	"net/http"
 	"slices"
 	"strings"
@@ -338,9 +339,10 @@ func TestThinkingBudgets(t *testing.T) {
 		t.Errorf("defaults changed: %v", defaultThinkingBudgets)
 	}
 	for cfg, want := range map[string]map[string]int{
-		`thinking_budgets: "huge" is not one of`:            {"huge": 4096},
-		`thinking_budgets: medium is 1023; it must be 1024`: {"medium": 1023},
-		`thinking_budgets: high is 0`:                       {"high": 0},
+		`thinking_budgets: "huge" is not one of`:                                   {"huge": 4096},
+		`thinking_budgets: medium is 1023; it must be between 1024 and 2147479551`: {"medium": 1023},
+		`thinking_budgets: high is 0`:                                              {"high": 0},
+		`thinking_budgets: max is 2147479552`:                                      {"max": math.MaxInt32 - budgetHeadroom + 1},
 	} {
 		_, err := NewFromConfig(Config{Region: "us-east-1", ThinkingBudgets: want})
 		if err == nil || !strings.Contains(err.Error(), cfg) {

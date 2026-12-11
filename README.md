@@ -390,7 +390,7 @@ Tool path:
 | `reasoning_effort: none` | `thinking: {type: disabled}` | nothing (thinking is off by default) | `reasoningConfig: {type: disabled}` | 400 unless dropped |
 | `thinking: {...}` | sent as `thinking`; `type: enabled` becomes `adaptive` (budget dropped, `display: summarized` unless set) | sent as is | 400 unless dropped | 400 unless dropped |
 
-Budgets for Claude older than 4.6, which `thinking_budgets` overrides per level (each value must be 1024 or more):
+Budgets for Claude older than 4.6, which `thinking_budgets` overrides per level (each value must be between 1024 and 2147479551):
 
 | Level | `minimal` | `low` | `medium` | `high` | `xhigh` | `max` |
 |---|---|---|---|---|---|---|

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -1057,6 +1058,23 @@ func TestThinkingBudgetsConfigured(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertDocument(t, cr, `{"thinking":{"type":"adaptive","display":"summarized"}}`)
+}
+
+// The largest accepted budget plus headroom is exactly MaxInt32.
+func TestThinkingBudgetLargest(t *testing.T) {
+	p, err := NewFromConfig(Config{Region: "us-east-1", ThinkingBudgets: map[string]int{"max": math.MaxInt32 - budgetHeadroom},
+		Models: map[string]ModelConfig{"old": {ID: oldClaudeID}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, _ := p.resolveModel("old")
+	cr, err := buildConverseRequest(body(`"reasoning_effort":"max"`), m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := *cr.InferenceConfig.MaxTokens; got != math.MaxInt32 {
+		t.Errorf("maxTokens = %d, want %d", got, math.MaxInt32)
+	}
 }
 
 func assertDocument(t *testing.T, cr *converseRequest, want string) {

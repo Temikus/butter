@@ -366,6 +366,10 @@ var defaultThinkingBudgets = thinkingBudgets{1024, 1024, 2048, 4096, 8192, 16384
 // minThinkingBudget is the smallest budget_tokens Claude takes.
 const minThinkingBudget = 1024
 
+// maxThinkingBudget is the largest configured budget: thinkingBudget adds
+// budgetHeadroom to it for maxTokens, an int32.
+const maxThinkingBudget = math.MaxInt32 - budgetHeadroom
+
 // budget returns the budget for effort, or 0 for a level with none.
 func (t *thinkingBudgets) budget(effort string) int32 {
 	if t == nil {
@@ -392,8 +396,8 @@ func buildThinkingBudgets(cfg map[string]int) (*thinkingBudgets, error) {
 			return nil, fmt.Errorf(`thinking_budgets: %q is not one of "minimal", "low", "medium", "high", "xhigh", "max"`, level)
 		}
 		v := cfg[level]
-		if v < minThinkingBudget || v > math.MaxInt32 {
-			return nil, fmt.Errorf("thinking_budgets: %s is %d; it must be %d or more", level, v, minThinkingBudget)
+		if v < minThinkingBudget || v > maxThinkingBudget {
+			return nil, fmt.Errorf("thinking_budgets: %s is %d; it must be between %d and %d", level, v, minThinkingBudget, maxThinkingBudget)
 		}
 		t[i] = int32(v)
 	}
