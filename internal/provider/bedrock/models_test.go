@@ -213,6 +213,9 @@ func TestNewFromConfigErrors(t *testing.T) {
 			c.Models["x"] = ModelConfig{ID: "cohere.embed-v4:0", InferenceProfile: "arn:aws:bedrock"}
 		}, `model "x": inference_profile "arn:aws:bedrock" is not a valid ARN`},
 		{"no region anywhere", func(c *Config) { c.AWS.Region, c.Region = "", "" }, `model "claude": no region`},
+		{"unlisted with no region", func(c *Config) {
+			c.AWS.Region, c.Region, c.Models, c.AllowUnlistedModels = "", "", nil, true
+		}, "allow_unlisted_models: no region: set region on the provider"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

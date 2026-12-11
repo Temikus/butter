@@ -491,6 +491,9 @@ func (p *Provider) buildModels(cfg Config) error {
 	if err != nil {
 		return err
 	}
+	if p.allowUnlisted && p.defaultRegion == "" {
+		return errors.New("allow_unlisted_models: no region: set region on the provider")
+	}
 	p.unlistedDefaults = model{
 		region:     p.defaultRegion,
 		client:     p.defaultClient,
