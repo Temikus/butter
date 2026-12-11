@@ -52,8 +52,8 @@ type ModelConfig struct {
 	Region           string
 	DropParams       []string
 	CacheControlMode string
-	// StructuredOutput is "native" or "tool"; empty means tool for Nova,
-	// native for every other family.
+	// StructuredOutput is "native" or "tool"; empty means tool for Nova and
+	// Claude older than 4.5, native for every other model.
 	StructuredOutput            string
 	CacheControlInjectionPoints []InjectionPoint
 	// ForcedToolChoice is "native" (default) or "auto". With auto, a client
@@ -418,7 +418,7 @@ func isDigit(c byte) bool { return c >= '0' && c <= '9' }
 
 // model is a resolved alias. Listed models are built once in NewFromConfig
 // and shared; do not modify one.
-// Fields are ordered so the struct stays 104 bytes (TestModelSize).
+// Fields are ordered so the struct stays 88 bytes (TestModelSize).
 type model struct {
 	alias   string // client-facing name
 	modelID string // sent as modelId: InferenceProfile, else ID
