@@ -2,7 +2,6 @@ package bedrock
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime"
@@ -73,12 +72,4 @@ func converseStream(ctx context.Context, m *model, cr *converseRequest) (*bedroc
 		return nil, awsError(err)
 	}
 	return out, nil
-}
-
-// notImplemented is the 501 a seam returns until its task fills it.
-func notImplemented(what string) error {
-	return &provider.ProviderError{
-		StatusCode: http.StatusNotImplemented,
-		Message:    fmt.Sprintf("bedrock: %s is not implemented", what),
-	}
 }
