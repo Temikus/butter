@@ -621,7 +621,10 @@ func (p *Provider) client(awsCfg aws.Config, region string) *bedrockruntime.Clie
 	if c, ok := p.clients[region]; ok {
 		return c
 	}
-	c := bedrockruntime.NewFromConfig(awsCfg, func(o *bedrockruntime.Options) { o.Region = region })
+	c := bedrockruntime.NewFromConfig(awsCfg, func(o *bedrockruntime.Options) {
+		o.Region = region
+		o.HTTPClient = eofSafeClient{o.HTTPClient}
+	})
 	p.clients[region] = c
 	return c
 }
