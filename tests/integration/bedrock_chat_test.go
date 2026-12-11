@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/temikus/butter/internal/provider"
 	"github.com/temikus/butter/internal/provider/bedrock"
 	"github.com/temikus/butter/internal/provider/bedrock/bedrocktest"
 )
@@ -553,6 +554,67 @@ func TestBedrockChat_FailoverOn503(t *testing.T) {
 	}
 }
 
+// Bedrock's 400 is not retried. With no other provider on the route, the
+// client gets its status and message.
+func TestBedrockChat_ValidationError(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		name, req := "body", `{"model":"claude","messages":[{"role":"user","content":"hi"}]}`
+		if stream {
+			name, req = "stream", `{"model":"claude","stream":true,"messages":[{"role":"user","content":"hi"}]}`
+		}
+		t.Run(name, func(t *testing.T) {
+			mock := bedrocktest.New(t, func(bedrocktest.Call) bedrocktest.Reply {
+				return bedrocktest.Error(http.StatusBadRequest, "ValidationException", "maxTokens exceeds the model limit")
+			})
+			butter := newServerCfg().
+				withBedrock(bedrock.Config{AWS: mock.AWSConfig("us-east-1"), Models: bedrockChatModels}).
+				withModel("claude", "bedrock").
+				withFailover().
+				build(t)
+
+			status, raw := post(t, butter.URL+"/v1/chat/completions", req, nil)
+			if status != http.StatusBadRequest || !bytes.Contains(raw, []byte("maxTokens exceeds the model limit")) {
+				t.Fatalf("status %d: %s", status, raw)
+			}
+			if n := len(mock.Calls()); n != 1 {
+				t.Errorf("bedrock calls = %d, want 1", n)
+			}
+		})
+	}
+}
+
+// An exception event after the stream starts ends the body without
+// [DONE], after the chunks already sent, and does not fail over.
+func TestBedrockChat_StreamErrorEvent(t *testing.T) {
+	mock := bedrockChatMock(t, "", []bedrocktest.StreamEvent{
+		bedrocktest.Event("messageStart", `{"role":"assistant"}`),
+		bedrocktest.Event("contentBlockDelta", `{"contentBlockIndex":0,"delta":{"text":"Hel"}}`),
+		bedrocktest.Exception("modelStreamErrorException", "model stream failed"),
+	})
+	openaiMock, openaiHits := mockCountingOpenAI(t, openAIStream)
+	butter := newServerCfg().
+		withBedrock(bedrock.Config{AWS: mock.AWSConfig("us-east-1"), Models: bedrockChatModels}).
+		withProvider("openai", openaiMock.URL).
+		withModel("claude", "bedrock", "openai").
+		withFailover().
+		build(t)
+
+	status, raw := post(t, butter.URL+"/v1/chat/completions",
+		`{"model":"claude","stream":true,"messages":[{"role":"user","content":"hi"}]}`, nil)
+	if status != http.StatusOK {
+		t.Fatalf("status %d: %s", status, raw)
+	}
+	if bytes.Contains(raw, []byte("[DONE]")) {
+		t.Errorf("stream sent [DONE] after an error event: %s", raw)
+	}
+	if !bytes.Contains(raw, []byte(`"content":"Hel"`)) {
+		t.Errorf("stream lost the chunk sent before the error: %s", raw)
+	}
+	if n := openaiHits.Load(); n != 0 {
+		t.Errorf("openai calls = %d, want 0", n)
+	}
+}
+
 // App-key usage on both chat paths. The stream request carries no
 // stream_options: the transport adds include_usage, and Bedrock's usage
 // chunk (with cache tokens) is what gets recorded.
@@ -591,14 +653,16 @@ func TestBedrockChat_AppKeyUsage(t *testing.T) {
 // mirroring BenchmarkVertexChat*:
 //   go test -tags integration -run '^$' -bench BedrockChat -benchmem ./tests/integration/
 
-func benchBedrockChat(b *testing.B, body string) {
-	mock := bedrockChatMock(b, bedrockChatFixture(b, "response-text.json"),
+// benchBedrockChat posts body in a loop. Converse answers with the reply
+// fixture, ConverseStream with stream-text.json.
+func benchBedrockChat(b *testing.B, reply, body string) {
+	mock := bedrockChatMock(b, bedrockChatFixture(b, reply),
 		bedrockChatEvents(b, bedrockChatFixture(b, "stream-text.json")))
 	mock.StopLogging()
 	awsCfg := mock.AWSConfig("us-east-1")
-	// The default 2 idle connections per host run the loop out of
-	// ephemeral ports when other benchmarks share the machine.
-	awsCfg.HTTPClient = &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 64}}
+	// The production client. With Go's http.Transport default of 2 idle
+	// connections per host, the loop runs out of ephemeral ports.
+	awsCfg.HTTPClient = provider.NewHTTPClient(0)
 	butter := newServerCfg().
 		withBedrock(bedrock.Config{AWS: awsCfg, Models: bedrockChatModels}).
 		withDefault("bedrock").
@@ -622,9 +686,14 @@ func benchBedrockChat(b *testing.B, body string) {
 }
 
 func BenchmarkBedrockChatNonStreaming(b *testing.B) {
-	benchBedrockChat(b, `{"model":"claude","messages":[{"role":"user","content":"hi"}]}`)
+	benchBedrockChat(b, "response-text.json", `{"model":"claude","messages":[{"role":"user","content":"hi"}]}`)
+}
+
+// A reply with tool calls takes the raw tool-input path.
+func BenchmarkBedrockChatNonStreamingToolUse(b *testing.B) {
+	benchBedrockChat(b, "response-tool-use.json", `{"model":"claude","messages":[{"role":"user","content":"hi"}]}`)
 }
 
 func BenchmarkBedrockChatStreaming(b *testing.B) {
-	benchBedrockChat(b, `{"model":"claude","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	benchBedrockChat(b, "response-text.json", `{"model":"claude","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
 }
