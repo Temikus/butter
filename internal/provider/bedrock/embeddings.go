@@ -306,42 +306,42 @@ func cohereVectorsFrom(body []byte, n int) ([]json.RawMessage, error) {
 // invalid input it returns some subslices but does not panic.
 func splitArray(raw []byte, n int) []json.RawMessage {
 	out := make([]json.RawMessage, 0, n)
-	i := skipSpace(raw, 0)
+	i := embedSkipSpace(raw, 0)
 	if i >= len(raw) || raw[i] != '[' {
 		return out
 	}
 	for i++; ; {
-		i = skipSpace(raw, i)
+		i = embedSkipSpace(raw, i)
 		if i >= len(raw) || raw[i] == ']' {
 			return out
 		}
-		end := skipValue(raw, i)
+		end := embedSkipValue(raw, i)
 		if end <= i {
 			return out
 		}
 		out = append(out, raw[i:end:end])
-		i = skipSpace(raw, end)
+		i = embedSkipSpace(raw, end)
 		if i < len(raw) && raw[i] == ',' {
 			i++
 		}
 	}
 }
 
-func skipSpace(b []byte, i int) int {
+func embedSkipSpace(b []byte, i int) int {
 	for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') {
 		i++
 	}
 	return i
 }
 
-// skipValue returns the index just past the value at i, or len(b) when
+// embedSkipValue returns the index just past the value at i, or len(b) when
 // the value does not end.
-func skipValue(b []byte, i int) int {
+func embedSkipValue(b []byte, i int) int {
 	switch b[i] {
 	case '"':
-		return skipString(b, i)
+		return embedSkipString(b, i)
 	case '[', '{':
-		return skipContainer(b, i)
+		return embedSkipContainer(b, i)
 	}
 	// A number, true, false or null runs to the next delimiter.
 	for i < len(b) {
@@ -354,13 +354,13 @@ func skipValue(b []byte, i int) int {
 	return i
 }
 
-// skipContainer returns the index just past the array or object at i.
-func skipContainer(b []byte, i int) int {
+// embedSkipContainer returns the index just past the array or object at i.
+func embedSkipContainer(b []byte, i int) int {
 	depth := 0
 	for i < len(b) {
 		switch b[i] {
 		case '"':
-			i = skipString(b, i)
+			i = embedSkipString(b, i)
 			continue
 		case '[', '{':
 			depth++
@@ -374,8 +374,8 @@ func skipContainer(b []byte, i int) int {
 	return len(b)
 }
 
-// skipString returns the index just past the string that opens at i.
-func skipString(b []byte, i int) int {
+// embedSkipString returns the index just past the string that opens at i.
+func embedSkipString(b []byte, i int) int {
 	for i++; i < len(b); i++ {
 		switch b[i] {
 		case '\\':
