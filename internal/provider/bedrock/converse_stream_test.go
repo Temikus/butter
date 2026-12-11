@@ -182,6 +182,76 @@ func TestConverseStreamToolUse(t *testing.T) {
 	)
 }
 
+// Argument fragments go out as Bedrock sent them: a number past float64
+// precision is kept.
+func TestConverseStreamToolArgumentsExact(t *testing.T) {
+	st := openStream(t, context.Background(), false,
+		bedrocktest.Event("messageStart", `{"role":"assistant"}`),
+		bedrocktest.Event("contentBlockStart", `{"contentBlockIndex":0,"start":{"toolUse":{"toolUseId":"t1","name":"lookup"}}}`),
+		bedrocktest.Event("contentBlockDelta", `{"contentBlockIndex":0,"delta":{"toolUse":{"input":"{\"id\":12345678901234567890}"}}}`),
+		bedrocktest.Event("contentBlockStop", `{"contentBlockIndex":0}`),
+		bedrocktest.Event("messageStop", `{"stopReason":"tool_use"}`))
+	chunks, err := readStream(t, st)
+	if err != io.EOF {
+		t.Fatalf("end = %v, want io.EOF", err)
+	}
+	checkChunks(t, chunks,
+		roleChunk,
+		delta(`{"tool_calls":[{"index":0,"id":"t1","type":"function","function":{"name":"lookup","arguments":""}}]}`),
+		delta(`{"tool_calls":[{"index":0,"function":{"arguments":"{\"id\":12345678901234567890}"}}]}`),
+		finish("tool_calls"),
+	)
+}
+
+// The output tool's input fragments go out as content, as they arrive; no
+// tool-call chunk names it. With no other tool call the finish is stop.
+func TestConverseStreamOutputTool(t *testing.T) {
+	st := openStream(t, context.Background(), true, loadEvents(t, "stream-output-tool.json")...)
+	chunks, err := readStream(t, st)
+	if err != io.EOF {
+		t.Fatalf("end = %v, want io.EOF", err)
+	}
+	checkChunks(t, chunks,
+		roleChunk,
+		delta(`{"content":"Here is the record."}`),
+		delta(`{"content":"{\"name\":\"Ada\","}`),
+		delta(`{"content":"\"id\":12345678901234567890,\"tags\":[\"math\"]}"}`),
+		finish("stop"),
+		`{"choices":[],"usage":{"prompt_tokens":50,"completion_tokens":20,"total_tokens":70}}`,
+	)
+}
+
+// A client tool call after the output tool keeps OpenAI index 0 and the
+// tool_calls finish reason.
+func TestConverseStreamOutputToolWithClientTool(t *testing.T) {
+	st := openStream(t, context.Background(), false, loadEvents(t, "stream-output-tool-client-tool.json")...)
+	chunks, err := readStream(t, st)
+	if err != io.EOF {
+		t.Fatalf("end = %v, want io.EOF", err)
+	}
+	checkChunks(t, chunks,
+		roleChunk,
+		delta(`{"content":"{\"city\":\"Paris\"}"}`),
+		delta(`{"tool_calls":[{"index":0,"id":"tooluse_w","type":"function","function":{"name":"get_weather","arguments":""}}]}`),
+		delta(`{"tool_calls":[{"index":0,"function":{"arguments":"{\"city\":\"Paris\"}"}}]}`),
+		finish("tool_calls"),
+	)
+}
+
+// An output tool with no input sends "{}" as content at its block stop.
+func TestConverseStreamOutputToolNoInput(t *testing.T) {
+	st := openStream(t, context.Background(), false,
+		bedrocktest.Event("messageStart", `{"role":"assistant"}`),
+		bedrocktest.Event("contentBlockStart", `{"contentBlockIndex":0,"start":{"toolUse":{"toolUseId":"t1","name":"`+outputToolName+`"}}}`),
+		bedrocktest.Event("contentBlockStop", `{"contentBlockIndex":0}`),
+		bedrocktest.Event("messageStop", `{"stopReason":"tool_use"}`))
+	chunks, err := readStream(t, st)
+	if err != io.EOF {
+		t.Fatalf("end = %v, want io.EOF", err)
+	}
+	checkChunks(t, chunks, roleChunk, delta(`{"content":"{}"}`), finish("stop"))
+}
+
 func TestConverseStreamReasoning(t *testing.T) {
 	st := openStream(t, context.Background(), true, loadEvents(t, "stream-reasoning.json")...)
 	chunks, err := readStream(t, st)
@@ -276,10 +346,15 @@ func BenchmarkConverseStreamChunk(b *testing.B) {
 			},
 		}},
 	}
-	for _, name := range []string{"content", "reasoning", "tool_args"} {
+	events["output_tool"] = events["tool_args"]
+	for _, name := range []string{"content", "reasoning", "tool_args", "output_tool"} {
 		b.Run(name, func(b *testing.B) {
-			s := &chatStream{head: streamHead("chatcmpl-0123456789", "claude"), reasoningBlock: -1}
-			s.tools = []streamTool{{block: 0}}
+			s := &chatStream{head: streamHead("chatcmpl-0123456789", "claude"), reasoningBlock: -1, outputToolBlock: -1}
+			if name == "output_tool" {
+				s.outputToolBlock = 0
+			} else {
+				s.tools = []streamTool{{block: 0}}
+			}
 			ev := events[name]
 			b.ReportAllocs()
 			for b.Loop() {

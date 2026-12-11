@@ -11,7 +11,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime"
+	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime/document"
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime/types"
 
 	"github.com/temikus/butter/internal/provider"
@@ -181,6 +183,100 @@ func TestTranslateConverseResponseToolOnly(t *testing.T) {
 		`{"role":"assistant","content":null,"tool_calls":[{"id":"t1","type":"function","function":{"name":"now","arguments":"{}"}}]}`)
 }
 
+// Tool arguments are Bedrock's bytes: a number past float64 precision and
+// the key order survive. The SDK's document holds float64.
+func TestTranslateConverseResponseToolArgumentsExact(t *testing.T) {
+	const args = `{"z":1,"id":12345678901234567890,"a":0.1000000000000000055511151231257827,"s":"é"}`
+	cb, _ := translate(t, bedrocktest.JSON(`{"output":{"message":{"role":"assistant","content":[`+
+		`{"toolUse":{"toolUseId":"t1","name":"lookup","input":`+args+`}}]}},"stopReason":"tool_use",`+
+		`"usage":{"inputTokens":1,"outputTokens":1,"totalTokens":2},"metrics":{"latencyMs":1}}`))
+	var msg struct {
+		ToolCalls []struct {
+			Function struct{ Arguments string } `json:"function"`
+		} `json:"tool_calls"`
+	}
+	if err := json.Unmarshal(cb.Choices[0].Message, &msg); err != nil || len(msg.ToolCalls) != 1 {
+		t.Fatalf("message %s: %v", cb.Choices[0].Message, err)
+	}
+	if got := msg.ToolCalls[0].Function.Arguments; got != args {
+		t.Errorf("arguments =\n  %s\nwant\n  %s", got, args)
+	}
+}
+
+// A ConverseOutput with no kept body, as a caller outside converse builds
+// it, falls back to the SDK's document.
+func TestTranslateConverseResponseToolArgumentsNoBody(t *testing.T) {
+	out := &bedrockruntime.ConverseOutput{
+		Output: &types.ConverseOutputMemberMessage{Value: types.Message{Content: []types.ContentBlock{
+			&types.ContentBlockMemberToolUse{Value: types.ToolUseBlock{
+				ToolUseId: aws.String("t1"), Name: aws.String("lookup"),
+				Input: document.NewLazyDocument(map[string]any{"city": "Paris"}),
+			}},
+			&types.ContentBlockMemberToolUse{Value: types.ToolUseBlock{
+				ToolUseId: aws.String("t2"), Name: aws.String(outputToolName),
+				Input: document.NewLazyDocument(map[string]any{"n": 1}),
+			}},
+		}}},
+		StopReason: types.StopReasonToolUse,
+	}
+	b, err := translateConverseResponse(out, &model{alias: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cb chatBody
+	if err := json.Unmarshal(b, &cb); err != nil {
+		t.Fatalf("%v: %s", err, b)
+	}
+	jsonEqual(t, "message", cb.Choices[0].Message, `{"role":"assistant","content":"{\"n\":1}",`+
+		`"tool_calls":[{"id":"t1","type":"function","function":{"name":"lookup","arguments":"{\"city\":\"Paris\"}"}}]}`)
+}
+
+// The output tool's input, as Bedrock sent it, is the content. Text beside
+// it is dropped so content parses as JSON, and with no other tool call the
+// finish reason is stop.
+func TestTranslateConverseResponseOutputTool(t *testing.T) {
+	cb, b := translate(t, bedrocktest.JSON(readFixture(t, "response-output-tool.json")))
+	c := cb.Choices[0]
+	if c.FinishReason != "stop" {
+		t.Errorf("finish_reason = %q", c.FinishReason)
+	}
+	var msg map[string]any
+	if err := json.Unmarshal(c.Message, &msg); err != nil {
+		t.Fatal(err)
+	}
+	const want = `{"name":"Ada","id":12345678901234567890,"tags":["math"]}`
+	if msg["content"] != want {
+		t.Errorf("content =\n  %v\nwant\n  %s", msg["content"], want)
+	}
+	if _, ok := msg["tool_calls"]; ok || bytes.Contains(b, []byte(outputToolName)) {
+		t.Errorf("output tool leaked into the body: %s", b)
+	}
+	jsonEqual(t, "usage", cb.Usage, `{"prompt_tokens":50,"completion_tokens":20,"total_tokens":70}`)
+}
+
+// With a client tool call beside it, the output tool is still content and
+// the real call keeps tool_calls and its finish reason.
+func TestTranslateConverseResponseOutputToolWithClientTool(t *testing.T) {
+	cb, _ := translate(t, bedrocktest.JSON(readFixture(t, "response-output-tool-client-tool.json")))
+	c := cb.Choices[0]
+	if c.FinishReason != "tool_calls" {
+		t.Errorf("finish_reason = %q", c.FinishReason)
+	}
+	jsonEqual(t, "message", c.Message, `{"role":"assistant","content":"{\"city\":\"Paris\"}",`+
+		`"tool_calls":[{"id":"tooluse_w","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]}`)
+}
+
+// An output tool with no input is "{}", so content still parses.
+func TestTranslateConverseResponseOutputToolNoInput(t *testing.T) {
+	cb, _ := translate(t, bedrocktest.JSON(`{"output":{"message":{"role":"assistant","content":[`+
+		`{"toolUse":{"toolUseId":"t1","name":"`+outputToolName+`"}}]}},"stopReason":"tool_use",`+
+		`"usage":{"inputTokens":1,"outputTokens":1,"totalTokens":2},"metrics":{"latencyMs":1}}`))
+	jsonEqual(t, "message", cb.Choices[0].Message, `{"role":"assistant","content":"{}"}`)
+	if f := cb.Choices[0].FinishReason; f != "stop" {
+		t.Errorf("finish_reason = %q", f)
+	}
+}
+
 func TestTranslateConverseResponseReasoning(t *testing.T) {
 	cb, _ := translate(t, bedrocktest.JSON(readFixture(t, "response-reasoning.json")))
 	jsonEqual(t, "message", cb.Choices[0].Message, `{
@@ -271,6 +367,9 @@ func checkJSONString(t *testing.T, s string) {
 		t.Fatalf("appendJSONString(%q) overwrote dst", s)
 	}
 	enc := got[1:]
+	if fromBytes := appendJSONString(nil, []byte(s)); !bytes.Equal(fromBytes, enc) {
+		t.Errorf("appendJSONString([]byte(%q)) = %s, string form %s", s, fromBytes, enc)
+	}
 	var dec string
 	if err := json.Unmarshal(enc, &dec); err != nil {
 		t.Fatalf("appendJSONString(%q) = %s: %v", s, enc, err)
@@ -295,7 +394,7 @@ func checkJSONString(t *testing.T, s string) {
 // BenchmarkTranslateConverseResponse prices the response translation
 // alone; the SDK decodes the fixture once, before the timer.
 func BenchmarkTranslateConverseResponse(b *testing.B) {
-	for _, name := range []string{"response-text.json", "response-tool-use.json", "response-reasoning.json"} {
+	for _, name := range []string{"response-text.json", "response-tool-use.json", "response-reasoning.json", "response-output-tool.json"} {
 		b.Run(strings.TrimSuffix(strings.TrimPrefix(name, "response-"), ".json"), func(b *testing.B) {
 			out, m := converseReply(b, bedrocktest.JSON(readFixture(b, name)))
 			b.ReportAllocs()

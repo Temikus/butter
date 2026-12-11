@@ -59,7 +59,7 @@ func (p *Provider) ChatCompletionStream(ctx context.Context, req *provider.ChatR
 }
 
 func converse(ctx context.Context, m *model, cr *converseRequest) (*bedrockruntime.ConverseOutput, error) {
-	out, err := m.client.Converse(ctx, cr.converseInput(m.modelID))
+	out, err := m.client.Converse(ctx, cr.converseInput(m.modelID), keepConverseBody)
 	if err != nil {
 		return nil, awsError(err)
 	}

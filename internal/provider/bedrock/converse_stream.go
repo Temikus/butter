@@ -27,12 +27,13 @@ func newConverseStream(ctx context.Context, out *bedrockruntime.ConverseStreamOu
 		}
 	}
 	return &chatStream{
-		ctx:            ctx,
-		es:             es,
-		events:         es.Events(),
-		head:           streamHead(completionID(out.ResultMetadata), m.alias),
-		includeUsage:   includeUsage,
-		reasoningBlock: -1,
+		ctx:             ctx,
+		es:              es,
+		events:          es.Events(),
+		head:            streamHead(completionID(out.ResultMetadata), m.alias),
+		includeUsage:    includeUsage,
+		reasoningBlock:  -1,
+		outputToolBlock: -1,
 	}, nil
 }
 
@@ -48,6 +49,11 @@ type chatStream struct {
 	tools          []streamTool // in start order; the slice index is the OpenAI index
 	reasoningBlock int32        // content block of the current reasoning block, or -1
 	reasoningCount int          // reasoning blocks so far
+
+	// The output tool's input goes out as content, never as a tool call.
+	outputToolBlock int32 // content block of the current output tool, or -1
+	outputToolArgs  bool  // a fragment of that block was sent
+	outputToolSeen  bool  // an output tool block started
 }
 
 type streamTool struct {
@@ -108,9 +114,13 @@ func (s *chatStream) chunk(ev types.ConverseStreamOutput) []byte {
 		if !ok {
 			return nil
 		}
+		id, name := aws.ToString(tu.Value.ToolUseId), aws.ToString(tu.Value.Name)
+		if name == outputToolName {
+			s.outputToolBlock, s.outputToolArgs, s.outputToolSeen = aws.ToInt32(v.Value.ContentBlockIndex), false, true
+			return nil
+		}
 		i := len(s.tools)
 		s.tools = append(s.tools, streamTool{block: aws.ToInt32(v.Value.ContentBlockIndex)})
-		id, name := aws.ToString(tu.Value.ToolUseId), aws.ToString(tu.Value.Name)
 		b := s.begin(64 + len(id) + len(name))
 		b = append(b, `{"tool_calls":[{"index":`...)
 		b = strconv.AppendInt(b, int64(i), 10)
@@ -123,7 +133,15 @@ func (s *chatStream) chunk(ev types.ConverseStreamOutput) []byte {
 	case *types.ConverseStreamOutputMemberContentBlockDelta:
 		return s.delta(aws.ToInt32(v.Value.ContentBlockIndex), v.Value.Delta)
 	case *types.ConverseStreamOutputMemberContentBlockStop:
-		i := s.tool(aws.ToInt32(v.Value.ContentBlockIndex))
+		block := aws.ToInt32(v.Value.ContentBlockIndex)
+		if block == s.outputToolBlock {
+			if s.outputToolArgs {
+				return nil
+			}
+			s.outputToolArgs = true
+			return s.content("{}")
+		}
+		i := s.tool(block)
 		if i < 0 || s.tools[i].hasArgs {
 			return nil
 		}
@@ -133,7 +151,7 @@ func (s *chatStream) chunk(ev types.ConverseStreamOutput) []byte {
 	case *types.ConverseStreamOutputMemberMessageStop:
 		b := s.begin(0)
 		b = append(b, "{}"...)
-		return endChoice(b, finishReason(v.Value.StopReason))
+		return endChoice(b, outputToolFinish(finishReason(v.Value.StopReason), s.outputToolSeen, len(s.tools) > 0))
 	case *types.ConverseStreamOutputMemberMetadata:
 		if !s.includeUsage {
 			return nil
@@ -153,12 +171,13 @@ func (s *chatStream) delta(block int32, d types.ContentBlockDelta) []byte {
 		if v.Value == "" {
 			return nil
 		}
-		b := s.begin(16 + len(v.Value))
-		b = append(b, `{"content":`...)
-		b = appendJSONString(b, v.Value)
-		return endChoice(append(b, '}'), "")
+		return s.content(v.Value)
 	case *types.ContentBlockDeltaMemberToolUse:
 		frag := aws.ToString(v.Value.Input)
+		if frag != "" && block == s.outputToolBlock {
+			s.outputToolArgs = true
+			return s.content(frag)
+		}
 		i := s.tool(block)
 		if frag == "" || i < 0 {
 			return nil
@@ -205,6 +224,13 @@ func (s *chatStream) reasoning(block int32, d types.ReasoningContentBlockDelta) 
 		return endChoice(append(b, `"}]}`...), "")
 	}
 	return nil
+}
+
+func (s *chatStream) content(text string) []byte {
+	b := s.begin(16 + len(text))
+	b = append(b, `{"content":`...)
+	b = appendJSONString(b, text)
+	return endChoice(append(b, '}'), "")
 }
 
 func (s *chatStream) toolArgs(i int, frag string) []byte {
