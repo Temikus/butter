@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime"
@@ -636,6 +637,14 @@ func toolArguments(args string) (document.Interface, error) {
 	return requestRawDocument{raw: []byte(args)}, nil
 }
 
+// rawDocumentNotUTF8 rejects a raw document field. The decoder copies a
+// json.RawMessage without checking UTF-8, and Bedrock would get the bytes
+// as they are. Arguments need no check: they decode as a string, which
+// turns bad bytes into U+FFFD.
+func rawDocumentNotUTF8(field string) error {
+	return badRequest(field + " is not valid UTF-8")
+}
+
 // requestRawDocument is a document whose JSON is already known; the SDK's JSON
 // serializer writes MarshalSmithyDocument's bytes as they are.
 type requestRawDocument struct {
@@ -1013,6 +1022,8 @@ func (b *requestBuilder) clientTools(tc *types.ToolConfiguration, tools []oaTool
 		schema := []byte(t.Function.Parameters)
 		if len(schema) == 0 || bytes.Equal(schema, jsonNull) {
 			schema = []byte(`{"type":"object","properties":{}}`)
+		} else if !utf8.Valid(schema) {
+			return rawDocumentNotUTF8(fmt.Sprintf("tools[%d].function.parameters", i))
 		}
 		tc.Tools = append(tc.Tools, &types.ToolMemberToolSpec{Value: types.ToolSpecification{
 			Name:        aws.String(t.Function.Name),
@@ -1135,6 +1146,9 @@ func structuredFallback(schema []byte, description string) (*structuredFallbackT
 	}
 	if string(top.Type) != `"object"` {
 		return nil, badRequest(`response_format json_schema schema must have type "object" on this model, which takes structured output as a tool call`)
+	}
+	if !utf8.Valid(schema) {
+		return nil, rawDocumentNotUTF8("response_format.json_schema.schema")
 	}
 	return &structuredFallbackTool{description: description, schema: schema}, nil
 }

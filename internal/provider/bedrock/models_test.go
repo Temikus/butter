@@ -142,7 +142,7 @@ func TestNewFromConfigAliases(t *testing.T) {
 			t.Fatalf("resolveModel(%q): %v", tt.alias, err)
 		}
 		if m.alias != tt.alias || m.modelID != tt.modelID || m.region != tt.region || m.family != tt.family ||
-			strings.Join(m.dropParams, ",") != tt.drops || m.unlisted {
+			strings.Join(derefDrops(m.dropParams), ",") != tt.drops || m.unlisted {
 			t.Errorf("%s = %+v", tt.alias, m)
 		}
 		if got := m.client.Options().Region; got != tt.region {
@@ -285,8 +285,8 @@ func TestMessagesTarget(t *testing.T) {
 
 // model is copied per unlisted request; keep it from growing unnoticed.
 func TestModelSize(t *testing.T) {
-	if got := unsafe.Sizeof(model{}); got != 104 {
-		t.Errorf("unsafe.Sizeof(model{}) = %d, want 104", got)
+	if got := unsafe.Sizeof(model{}); got != 88 {
+		t.Errorf("unsafe.Sizeof(model{}) = %d, want 88", got)
 	}
 }
 
@@ -557,10 +557,13 @@ func TestNewFromConfigCacheErrors(t *testing.T) {
 		{"forced_tool_choice value", func(c *Config) { c.Models["x"] = ModelConfig{ID: "m.x", ForcedToolChoice: "any"} }, `model "x": forced_tool_choice "any" is not one of "native", "auto"`},
 		{"forced auto with tool output", func(c *Config) {
 			c.Models["x"] = ModelConfig{ID: "us.anthropic.claude-sonnet-5-5", StructuredOutput: "tool", ForcedToolChoice: "auto"}
-		}, `model "x": forced_tool_choice "auto" cannot be used with structured_output "tool"`},
+		}, `model "x": forced_tool_choice "auto" needs the native structured output path, and this alias uses the tool path (the default for Nova and Claude older than 4.5); set structured_output: native`},
 		{"forced auto on nova default", func(c *Config) {
 			c.Models["x"] = ModelConfig{ID: "amazon.nova-2-lite-v1:0", ForcedToolChoice: "auto"}
-		}, `model "x": forced_tool_choice "auto" cannot be used with structured_output "tool"`},
+		}, `model "x": forced_tool_choice "auto" needs the native structured output path`},
+		{"forced auto on older claude default", func(c *Config) {
+			c.Models["x"] = ModelConfig{ID: "anthropic.claude-sonnet-4-20250514-v1:0", ForcedToolChoice: "auto"}
+		}, `model "x": forced_tool_choice "auto" needs the native structured output path`},
 		{"forced on embeddings", func(c *Config) {
 			c.Models["x"] = ModelConfig{ID: "cohere.embed-v4:0", ForcedToolChoice: "native"}
 		}, `model "x": forced_tool_choice does not apply to the cohere-embed-v4 family`},
@@ -616,4 +619,11 @@ func BenchmarkMessagesTarget(b *testing.B) {
 			}
 		})
 	}
+}
+
+func derefDrops(p *[]string) []string {
+	if p == nil {
+		return nil
+	}
+	return *p
 }

@@ -426,7 +426,7 @@ type model struct {
 	client  *bedrockruntime.Client // the region's shared client
 	// dropParams is shared with the provider defaults for unlisted names:
 	// never write to it.
-	dropParams []string
+	dropParams *[]string
 	// points is nil when the alias has none (always for unlisted names).
 	// A pointer, not a slice, keeps the struct small.
 	points *[]injectionPoint
@@ -445,7 +445,7 @@ type model struct {
 
 // drops reports whether the alias lists param in drop_params.
 func (m *model) drops(param string) bool {
-	return slices.Contains(m.dropParams, param)
+	return m.dropParams != nil && slices.Contains(*m.dropParams, param)
 }
 
 // resolveModel maps a chat or embeddings model name to its alias. An
@@ -490,7 +490,7 @@ func (p *Provider) buildModels(cfg Config) error {
 	p.unlistedDefaults = model{
 		region:     p.defaultRegion,
 		client:     p.defaultClient,
-		dropParams: slices.Clone(cfg.DropParams),
+		dropParams: dropList(cfg.DropParams),
 		budgets:    budgets,
 		cacheMode:  mode,
 	}
@@ -544,7 +544,7 @@ func (p *Provider) buildModel(awsCfg aws.Config, alias string, mc ModelConfig, w
 		return nil, fmt.Errorf("inference_profile is in region %q, but the alias uses %q", region, m.region)
 	}
 	if mc.DropParams != nil {
-		m.dropParams = slices.Clone(mc.DropParams)
+		m.dropParams = dropList(mc.DropParams)
 	}
 	return &m, nil
 }
@@ -597,10 +597,9 @@ func (m *model) setForcedAndRequestPoints(mc ModelConfig) error {
 	switch mc.ForcedToolChoice {
 	case "", "native":
 	case "auto":
-		// The structured output fallback needs a forced tool. Nova takes
-		// the fallback unless structured_output is "native".
+		// The structured output fallback needs a forced tool.
 		if m.output == outputTool {
-			return errors.New(`forced_tool_choice "auto" cannot be used with structured_output "tool" (the default for Nova): the fallback needs a forced tool`)
+			return errors.New(`forced_tool_choice "auto" needs the native structured output path, and this alias uses the tool path (the default for Nova and Claude older than 4.5); set structured_output: native`)
 		}
 		m.forcedAuto = true
 	default:
@@ -655,4 +654,12 @@ func sortedKeys[V any](m map[string]V) []string {
 	}
 	slices.Sort(keys)
 	return keys
+}
+
+func dropList(params []string) *[]string {
+	if params == nil {
+		return nil
+	}
+	c := slices.Clone(params)
+	return &c
 }

@@ -364,6 +364,45 @@ func TestToolDocumentsVerbatim(t *testing.T) {
 	}
 }
 
+// Raw documents go to the wire as they are, so invalid UTF-8 in one is a
+// 400. Arguments are a JSON string: decoding already turned bad bytes into
+// U+FFFD.
+func TestRawDocumentsUTF8(t *testing.T) {
+	const bad = "\xff"
+	t.Run("tool parameters", func(t *testing.T) {
+		m := testModelCfg(t, ModelConfig{ID: claudeID})
+		in := `{"messages":[{"role":"user","content":"q"}],"tools":[{"type":"function","function":{"name":"f"}},` +
+			`{"type":"function","function":{"name":"g","parameters":{"type":"object","description":"` + bad + `"}}}]}`
+		_, err := buildConverseRequest([]byte(in), m)
+		assertBadRequest(t, err, "tools[1].function.parameters is not valid UTF-8")
+	})
+	t.Run("fallback schema", func(t *testing.T) {
+		m := testModelCfg(t, ModelConfig{ID: "amazon.nova-2-lite-v1:0"})
+		in := `{"messages":[{"role":"user","content":"q"}],"response_format":{"type":"json_schema","json_schema":{"name":"o",` +
+			`"schema":{"type":"object","description":"` + bad + `"}}}}`
+		_, err := buildConverseRequest([]byte(in), m)
+		assertBadRequest(t, err, "response_format.json_schema.schema is not valid UTF-8")
+	})
+	t.Run("arguments replaced", func(t *testing.T) {
+		s := bedrocktest.New(t, func(bedrocktest.Call) bedrocktest.Reply { return bedrocktest.JSON(converseOK) })
+		p := mockProvider(t, s, Config{Models: map[string]ModelConfig{"m": {ID: claudeID}}})
+		m, _ := p.resolveModel("m")
+		in := `{"messages":[{"role":"user","content":"q"},` +
+			`{"role":"assistant","tool_calls":[{"id":"c","type":"function","function":{"name":"f","arguments":"{\"a\":\"` + bad + `\"}"}}]},` +
+			`{"role":"tool","tool_call_id":"c","content":"r"}]}`
+		cr, err := buildConverseRequest([]byte(in), m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := converse(context.Background(), m, cr); err != nil {
+			t.Fatal(err)
+		}
+		if wire := s.Calls()[0].Body; !bytes.Contains(wire, []byte(`"input":{"a":"`+"�"+`"}`)) {
+			t.Errorf("wire body lacks the replaced argument:\n%s", wire)
+		}
+	})
+}
+
 func strconvQuote(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
