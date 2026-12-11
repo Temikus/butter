@@ -70,7 +70,7 @@ func (p *messageParts) add(cb types.ContentBlock) {
 		p.tools = append(p.tools, `,"type":"function","function":{"name":`...)
 		p.tools = appendJSONString(p.tools, aws.ToString(v.Value.Name))
 		p.tools = append(p.tools, `,"arguments":`...)
-		p.tools = appendJSONString(p.tools, toolArguments(v.Value.Input))
+		p.tools = appendJSONString(p.tools, toolArgumentsJSON(v.Value.Input))
 		p.tools = append(p.tools, "}}"...)
 	case *types.ContentBlockMemberReasoningContent:
 		p.addReasoning(v.Value)
@@ -136,9 +136,9 @@ func completionID(md middleware.Metadata) string {
 	return "chatcmpl-" + strconv.FormatInt(time.Now().UnixNano(), 36)
 }
 
-// toolArguments is the tool input as a JSON string. A call with no input
+// toolArgumentsJSON is the tool input as a JSON string. A call with no input
 // gets "{}": OpenAI clients parse arguments as JSON.
-func toolArguments(in document.Interface) string {
+func toolArgumentsJSON(in document.Interface) string {
 	if in == nil {
 		return "{}"
 	}
