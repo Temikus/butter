@@ -1,0 +1,13 @@
+[
+  {"type": "messageStart", "payload": {"role": "assistant"}},
+  {"type": "contentBlockDelta", "payload": {"contentBlockIndex": 0, "delta": {"text": "Let me check."}}},
+  {"type": "contentBlockStop", "payload": {"contentBlockIndex": 0}},
+  {"type": "contentBlockStart", "payload": {"contentBlockIndex": 1, "start": {"toolUse": {"toolUseId": "tooluse_1", "name": "get_weather"}}}},
+  {"type": "contentBlockDelta", "payload": {"contentBlockIndex": 1, "delta": {"toolUse": {"input": "{\"city\":"}}}},
+  {"type": "contentBlockDelta", "payload": {"contentBlockIndex": 1, "delta": {"toolUse": {"input": "\"Paris\"}"}}}},
+  {"type": "contentBlockStop", "payload": {"contentBlockIndex": 1}},
+  {"type": "contentBlockStart", "payload": {"contentBlockIndex": 2, "start": {"toolUse": {"toolUseId": "tooluse_2", "name": "get_time"}}}},
+  {"type": "contentBlockStop", "payload": {"contentBlockIndex": 2}},
+  {"type": "messageStop", "payload": {"stopReason": "tool_use"}},
+  {"type": "metadata", "payload": {"usage": {"inputTokens": 40, "outputTokens": 30, "totalTokens": 70}, "metrics": {"latencyMs": 410}}}
+]

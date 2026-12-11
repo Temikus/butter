@@ -1,0 +1,22 @@
+{
+  "output": {
+    "message": {
+      "role": "assistant",
+      "content": [
+        {"reasoningContent": {"reasoningText": {"text": "First, add.", "signature": "sig-one"}}},
+        {"reasoningContent": {"redactedContent": "c2VjcmV0"}},
+        {"reasoningContent": {"reasoningText": {"text": " Then check.", "signature": "sig-two"}}},
+        {"text": "4"}
+      ]
+    }
+  },
+  "stopReason": "end_turn",
+  "usage": {
+    "inputTokens": 28,
+    "outputTokens": 253,
+    "totalTokens": 3779,
+    "cacheReadInputTokens": 1898,
+    "cacheWriteInputTokens": 1600
+  },
+  "metrics": {"latencyMs": 900}
+}

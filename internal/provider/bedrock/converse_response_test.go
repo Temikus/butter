@@ -1,0 +1,293 @@
+package bedrock
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"os"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime"
+	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime/types"
+
+	"github.com/temikus/butter/internal/provider"
+	"github.com/temikus/butter/internal/provider/bedrock/bedrocktest"
+)
+
+// Fixtures in testdata/response-* follow the Bedrock API Reference:
+// Converse "Response Syntax", ContentBlock, ReasoningContentBlock,
+// ReasoningTextBlock, ToolUseBlock and TokenUsage. Not confirmed there:
+// that inputTokens excludes cache read and write tokens. An AWS blog post
+// on Bedrock prompt caching shows it for Claude on Converse; L1 checks it.
+
+// testRequest is a minimal Converse request, so tests do not depend on the
+// request translator.
+var testRequest = &converseRequest{Messages: []types.Message{{
+	Role:    types.ConversationRoleUser,
+	Content: []types.ContentBlock{&types.ContentBlockMemberText{Value: "hi"}},
+}}}
+
+func readFixture(t testing.TB, name string) string {
+	t.Helper()
+	b, err := os.ReadFile("testdata/" + name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// converseReply sends rep through the mock and the real SDK client and
+// returns what Converse decoded, with the alias it used.
+func converseReply(t testing.TB, rep bedrocktest.Reply) (*bedrockruntime.ConverseOutput, *model) {
+	t.Helper()
+	s := bedrocktest.New(t, func(bedrocktest.Call) bedrocktest.Reply { return rep })
+	cfg := Config{AWS: s.AWSConfig("us-east-1"), Models: map[string]ModelConfig{
+		"claude": {ID: "us.anthropic.claude-sonnet-5-5"},
+	}}
+	p, err := NewFromConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := p.resolveModel("claude")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := converse(context.Background(), m, testRequest)
+	if err != nil {
+		t.Fatalf("converse: %v", err)
+	}
+	return out, m
+}
+
+// chatBody is the part of an OpenAI chat.completion body the tests read.
+type chatBody struct {
+	ID      string `json:"id"`
+	Object  string `json:"object"`
+	Created int64  `json:"created"`
+	Model   string `json:"model"`
+	Choices []struct {
+		Index        int             `json:"index"`
+		Message      json.RawMessage `json:"message"`
+		FinishReason string          `json:"finish_reason"`
+	} `json:"choices"`
+	Usage json.RawMessage `json:"usage"`
+}
+
+func translate(t *testing.T, rep bedrocktest.Reply) (chatBody, []byte) {
+	t.Helper()
+	out, m := converseReply(t, rep)
+	b, err := translateConverseResponse(out, m)
+	if err != nil {
+		t.Fatalf("translateConverseResponse: %v", err)
+	}
+	if !json.Valid(b) {
+		t.Fatalf("body is not JSON: %s", b)
+	}
+	var cb chatBody
+	if err := json.Unmarshal(b, &cb); err != nil {
+		t.Fatal(err)
+	}
+	if len(cb.Choices) != 1 {
+		t.Fatalf("choices = %d: %s", len(cb.Choices), b)
+	}
+	return cb, b
+}
+
+// jsonEqual fails unless got and want hold the same JSON value.
+func jsonEqual(t *testing.T, what string, got []byte, want string) {
+	t.Helper()
+	var g, w any
+	if err := json.Unmarshal(got, &g); err != nil {
+		t.Fatalf("%s: %v: %s", what, err, got)
+	}
+	if err := json.Unmarshal([]byte(want), &w); err != nil {
+		t.Fatalf("%s: bad want: %v", what, err)
+	}
+	if !reflect.DeepEqual(g, w) {
+		t.Errorf("%s =\n  %s\nwant\n  %s", what, got, want)
+	}
+}
+
+func TestTranslateConverseResponseText(t *testing.T) {
+	rep := bedrocktest.JSON(readFixture(t, "response-text.json"))
+	rep.Header = http.Header{"X-Amzn-Requestid": {"req-1"}}
+	cb, _ := translate(t, rep)
+	if cb.ID != "chatcmpl-req-1" || cb.Object != "chat.completion" || cb.Created <= 0 || cb.Model != "claude" {
+		t.Errorf("head = %q %q %d %q", cb.ID, cb.Object, cb.Created, cb.Model)
+	}
+	c := cb.Choices[0]
+	if c.Index != 0 || c.FinishReason != "stop" {
+		t.Errorf("choice = %d %q", c.Index, c.FinishReason)
+	}
+	jsonEqual(t, "message", c.Message, `{"role":"assistant","content":"Hello, \"world\".\nBye."}`)
+	jsonEqual(t, "usage", cb.Usage, `{"prompt_tokens":12,"completion_tokens":5,"total_tokens":17}`)
+}
+
+func TestTranslateConverseResponseNoRequestID(t *testing.T) {
+	cb, _ := translate(t, bedrocktest.JSON(readFixture(t, "response-text.json")))
+	if !strings.HasPrefix(cb.ID, "chatcmpl-") || len(cb.ID) <= len("chatcmpl-") {
+		t.Errorf("id = %q", cb.ID)
+	}
+}
+
+func TestTranslateConverseResponseToolUse(t *testing.T) {
+	cb, _ := translate(t, bedrocktest.JSON(readFixture(t, "response-tool-use.json")))
+	c := cb.Choices[0]
+	if c.FinishReason != "tool_calls" {
+		t.Errorf("finish_reason = %q", c.FinishReason)
+	}
+	var msg struct {
+		Role      string  `json:"role"`
+		Content   *string `json:"content"`
+		ToolCalls []struct {
+			ID       string `json:"id"`
+			Type     string `json:"type"`
+			Function struct {
+				Name      string `json:"name"`
+				Arguments string `json:"arguments"`
+			} `json:"function"`
+		} `json:"tool_calls"`
+	}
+	if err := json.Unmarshal(c.Message, &msg); err != nil {
+		t.Fatal(err)
+	}
+	if msg.Content == nil || *msg.Content != "Let me check." {
+		t.Errorf("content = %v", msg.Content)
+	}
+	if len(msg.ToolCalls) != 2 {
+		t.Fatalf("tool_calls = %s", c.Message)
+	}
+	tc := msg.ToolCalls[0]
+	if tc.ID != "tooluse_1" || tc.Type != "function" || tc.Function.Name != "get_weather" {
+		t.Errorf("tool call 0 = %+v", tc)
+	}
+	jsonEqual(t, "arguments 0", []byte(tc.Function.Arguments), `{"city":"Paris","days":2}`)
+	if tc := msg.ToolCalls[1]; tc.ID != "tooluse_2" || tc.Function.Name != "get_time" || tc.Function.Arguments != "{}" {
+		t.Errorf("tool call 1 = %+v", tc)
+	}
+}
+
+// A tool call with no input still has arguments "{}"; with no text the
+// content is null, as OpenAI sends it.
+func TestTranslateConverseResponseToolOnly(t *testing.T) {
+	cb, _ := translate(t, bedrocktest.JSON(`{"output":{"message":{"role":"assistant","content":[`+
+		`{"toolUse":{"toolUseId":"t1","name":"now"}}]}},"stopReason":"tool_use",`+
+		`"usage":{"inputTokens":1,"outputTokens":1,"totalTokens":2},"metrics":{"latencyMs":1}}`))
+	jsonEqual(t, "message", cb.Choices[0].Message,
+		`{"role":"assistant","content":null,"tool_calls":[{"id":"t1","type":"function","function":{"name":"now","arguments":"{}"}}]}`)
+}
+
+func TestTranslateConverseResponseReasoning(t *testing.T) {
+	cb, _ := translate(t, bedrocktest.JSON(readFixture(t, "response-reasoning.json")))
+	jsonEqual(t, "message", cb.Choices[0].Message, `{
+		"role": "assistant",
+		"content": "4",
+		"reasoning_content": "First, add. Then check.",
+		"thinking_blocks": [
+			{"type": "thinking", "thinking": "First, add.", "signature": "sig-one"},
+			{"type": "redacted_thinking", "data": "c2VjcmV0"},
+			{"type": "thinking", "thinking": " Then check.", "signature": "sig-two"}
+		]
+	}`)
+}
+
+// prompt_tokens is input plus cache read plus cache write tokens.
+func TestTranslateConverseResponseCacheUsage(t *testing.T) {
+	cb, _ := translate(t, bedrocktest.JSON(readFixture(t, "response-reasoning.json")))
+	jsonEqual(t, "usage", cb.Usage, `{
+		"prompt_tokens": 3526,
+		"completion_tokens": 253,
+		"total_tokens": 3779,
+		"prompt_tokens_details": {"cached_tokens": 1898},
+		"cache_read_input_tokens": 1898,
+		"cache_creation_input_tokens": 1600
+	}`)
+}
+
+func TestTranslateConverseResponseFinishReasons(t *testing.T) {
+	for stop, want := range map[string]string{
+		"end_turn":                      "stop",
+		"stop_sequence":                 "stop",
+		"max_tokens":                    "length",
+		"model_context_window_exceeded": "length",
+		"tool_use":                      "tool_calls",
+		"content_filtered":              "content_filter",
+		"guardrail_intervened":          "content_filter",
+		"malformed_model_output":        "stop",
+		"some_new_reason":               "stop",
+	} {
+		cb, _ := translate(t, bedrocktest.JSON(`{"output":{"message":{"role":"assistant","content":[{"text":"x"}]}},`+
+			`"stopReason":"`+stop+`","usage":{"inputTokens":1,"outputTokens":1,"totalTokens":2},"metrics":{"latencyMs":1}}`))
+		if got := cb.Choices[0].FinishReason; got != want {
+			t.Errorf("%s: finish_reason = %q, want %q", stop, got, want)
+		}
+	}
+}
+
+func TestTranslateConverseResponseNoMessage(t *testing.T) {
+	_, err := translateConverseResponse(&bedrockruntime.ConverseOutput{}, &model{alias: "x"})
+	var pe *provider.ProviderError
+	if !errors.As(err, &pe) || pe.StatusCode != http.StatusBadGateway {
+		t.Fatalf("err = %v, want 502 ProviderError", err)
+	}
+}
+
+var jsonStringCases = []string{
+	"",
+	"plain ascii",
+	"quote \" backslash \\ slash /",
+	"\n\r\t\b\f\x00\x01\x1f\x7f",
+	"<html> & 'apos'",
+	"unicode: héllo, 日本, 🦀",
+	"separators    ",
+	"bad utf8 \xff\xfe end",
+	"truncated \xe6\x97",
+}
+
+// appendJSONString must match encoding/json without HTML escaping.
+func TestAppendJSONString(t *testing.T) {
+	for _, s := range jsonStringCases {
+		checkJSONString(t, s)
+	}
+}
+
+func FuzzAppendJSONString(f *testing.F) {
+	for _, s := range jsonStringCases {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, s string) { checkJSONString(t, s) })
+}
+
+func checkJSONString(t *testing.T, s string) {
+	t.Helper()
+	var want bytes.Buffer
+	enc := json.NewEncoder(&want)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(s); err != nil {
+		t.Fatal(err)
+	}
+	got := appendJSONString([]byte("x"), s)
+	if string(got) != "x"+strings.TrimSuffix(want.String(), "\n") {
+		t.Errorf("appendJSONString(%q) = %s, want %s", s, got[1:], want.Bytes())
+	}
+}
+
+// BenchmarkTranslateConverseResponse prices the response translation
+// alone; the SDK decodes the fixture once, before the timer.
+func BenchmarkTranslateConverseResponse(b *testing.B) {
+	for _, name := range []string{"response-text.json", "response-tool-use.json", "response-reasoning.json"} {
+		b.Run(strings.TrimSuffix(strings.TrimPrefix(name, "response-"), ".json"), func(b *testing.B) {
+			out, m := converseReply(b, bedrocktest.JSON(readFixture(b, name)))
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := translateConverseResponse(out, m); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
