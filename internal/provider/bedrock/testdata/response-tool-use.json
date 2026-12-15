@@ -1,0 +1,15 @@
+{
+  "output": {
+    "message": {
+      "role": "assistant",
+      "content": [
+        {"text": "Let me check."},
+        {"toolUse": {"toolUseId": "tooluse_1", "name": "get_weather", "input": {"city": "Paris", "days": 2}}},
+        {"toolUse": {"toolUseId": "tooluse_2", "name": "get_time", "input": {}}}
+      ]
+    }
+  },
+  "stopReason": "tool_use",
+  "usage": {"inputTokens": 40, "outputTokens": 30, "totalTokens": 70},
+  "metrics": {"latencyMs": 410}
+}

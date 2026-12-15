@@ -1,0 +1,11 @@
+[
+  {"type": "messageStart", "payload": {"role": "assistant"}},
+  {"type": "contentBlockDelta", "payload": {"contentBlockIndex": 0, "delta": {"text": "Here is the record."}}},
+  {"type": "contentBlockStop", "payload": {"contentBlockIndex": 0}},
+  {"type": "contentBlockStart", "payload": {"contentBlockIndex": 1, "start": {"toolUse": {"toolUseId": "tooluse_o", "name": "butter_structured_output"}}}},
+  {"type": "contentBlockDelta", "payload": {"contentBlockIndex": 1, "delta": {"toolUse": {"input": "{\"name\":\"Ada\","}}}},
+  {"type": "contentBlockDelta", "payload": {"contentBlockIndex": 1, "delta": {"toolUse": {"input": "\"id\":12345678901234567890,\"tags\":[\"math\"]}"}}}},
+  {"type": "contentBlockStop", "payload": {"contentBlockIndex": 1}},
+  {"type": "messageStop", "payload": {"stopReason": "tool_use"}},
+  {"type": "metadata", "payload": {"usage": {"inputTokens": 50, "outputTokens": 20, "totalTokens": 70}, "metrics": {"latencyMs": 300}}}
+]

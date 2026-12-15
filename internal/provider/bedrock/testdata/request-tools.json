@@ -1,0 +1,52 @@
+{
+  "alias": {"id": "us.anthropic.claude-sonnet-5-5"},
+  "openai": {
+    "model": "m",
+    "tools": [
+      {"type": "function", "function": {
+        "name": "get_weather",
+        "description": "Weather for a city",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string", "maxLength": 64}}, "required": ["city"]}
+      }},
+      {"type": "function", "function": {"name": "get_time"}, "cache_control": {"type": "ephemeral", "ttl": "1h"}}
+    ],
+    "tool_choice": "required",
+    "messages": [
+      {"role": "user", "content": "Weather and time in Paris?"},
+      {"role": "assistant", "content": null, "tool_calls": [
+        {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\",\"order\":12345678901234567890}"}},
+        {"id": "call_2", "type": "function", "function": {"name": "get_time", "arguments": ""}}
+      ]},
+      {"role": "tool", "tool_call_id": "call_1", "content": "18C"},
+      {"role": "tool", "tool_call_id": "call_2", "content": [{"type": "text", "text": "14:00"}]},
+      {"role": "user", "content": "Thanks."}
+    ]
+  },
+  "include_usage": false,
+  "converse": {
+    "toolConfig": {
+      "tools": [
+        {"toolSpec": {
+          "name": "get_weather",
+          "description": "Weather for a city",
+          "inputSchema": {"json": {"type": "object", "properties": {"city": {"type": "string", "maxLength": 64}}, "required": ["city"]}}
+        }},
+        {"toolSpec": {"name": "get_time", "inputSchema": {"json": {"type": "object", "properties": {}}}}},
+        {"cachePoint": {"type": "default", "ttl": "1h"}}
+      ],
+      "toolChoice": {"any": {}}
+    },
+    "messages": [
+      {"role": "user", "content": [{"text": "Weather and time in Paris?"}]},
+      {"role": "assistant", "content": [
+        {"toolUse": {"toolUseId": "call_1", "name": "get_weather", "input": {"city": "Paris", "order": 12345678901234567890}}},
+        {"toolUse": {"toolUseId": "call_2", "name": "get_time", "input": {}}}
+      ]},
+      {"role": "user", "content": [
+        {"toolResult": {"toolUseId": "call_1", "content": [{"text": "18C"}]}},
+        {"toolResult": {"toolUseId": "call_2", "content": [{"text": "14:00"}]}},
+        {"text": "Thanks."}
+      ]}
+    ]
+  }
+}

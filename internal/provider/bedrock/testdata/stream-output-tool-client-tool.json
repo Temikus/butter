@@ -1,0 +1,11 @@
+[
+  {"type": "messageStart", "payload": {"role": "assistant"}},
+  {"type": "contentBlockStart", "payload": {"contentBlockIndex": 0, "start": {"toolUse": {"toolUseId": "tooluse_o", "name": "butter_structured_output"}}}},
+  {"type": "contentBlockDelta", "payload": {"contentBlockIndex": 0, "delta": {"toolUse": {"input": "{\"city\":\"Paris\"}"}}}},
+  {"type": "contentBlockStop", "payload": {"contentBlockIndex": 0}},
+  {"type": "contentBlockStart", "payload": {"contentBlockIndex": 1, "start": {"toolUse": {"toolUseId": "tooluse_w", "name": "get_weather"}}}},
+  {"type": "contentBlockDelta", "payload": {"contentBlockIndex": 1, "delta": {"toolUse": {"input": "{\"city\":\"Paris\"}"}}}},
+  {"type": "contentBlockStop", "payload": {"contentBlockIndex": 1}},
+  {"type": "messageStop", "payload": {"stopReason": "tool_use"}},
+  {"type": "metadata", "payload": {"usage": {"inputTokens": 60, "outputTokens": 25, "totalTokens": 85}, "metrics": {"latencyMs": 320}}}
+]

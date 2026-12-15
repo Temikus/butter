@@ -1,0 +1,13 @@
+{
+  "alias": {"id": "amazon.nova-2-lite-v1:0"},
+  "openai": {
+    "model": "m",
+    "reasoning_effort": "minimal",
+    "messages": [{"role": "user", "content": "2+2?"}]
+  },
+  "include_usage": false,
+  "converse": {
+    "additionalModelRequestFields": {"reasoningConfig": {"type": "enabled", "maxReasoningEffort": "low"}},
+    "messages": [{"role": "user", "content": [{"text": "2+2?"}]}]
+  }
+}

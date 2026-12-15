@@ -1,8 +1,14 @@
 package transport
 
-import "bytes"
+import (
+	"bytes"
+	"encoding/json"
+)
 
-var streamKey = []byte("stream")
+var (
+	streamKey = []byte("stream")
+	modelKey  = []byte("model")
+)
 
 // isStreamRequest reports whether the body sets a top-level "stream": true.
 // Walks the outermost object only, skipping nested values, so a `"stream":true`
@@ -54,6 +60,75 @@ func isStreamRequest(body []byte) bool {
 		if i < 0 {
 			return stream
 		}
+	}
+}
+
+// topLevelString returns the top-level string value of key, or "" when it
+// is absent or not a string. It walks the body as isStreamRequest does,
+// with the same last-wins rule; isStreamRequest keeps its own loop because
+// it is on the request path.
+func topLevelString(body, key []byte) string {
+	v := topLevelValue(body, key)
+	if len(v) < 2 || v[0] != '"' || v[len(v)-1] != '"' {
+		return ""
+	}
+	if bytes.IndexByte(v, '\\') < 0 {
+		return string(v[1 : len(v)-1])
+	}
+	var s string
+	_ = json.Unmarshal(v, &s)
+	return s
+}
+
+// topLevelValue returns the raw value of the last top-level key in a JSON
+// object, or nil. On malformed input it returns what it found before.
+func topLevelValue(body, key []byte) []byte {
+	var found []byte
+	i := skipJSONSpace(body, 0)
+	if i >= len(body) || body[i] != '{' {
+		return nil
+	}
+	i++
+
+	for {
+		i = skipJSONSpace(body, i)
+		if i >= len(body) {
+			return found
+		}
+		switch body[i] {
+		case ',':
+			i++
+			continue
+		case '"':
+		default:
+			// '}' or malformed input
+			return found
+		}
+
+		keyStart := i + 1
+		keyEnd := scanJSONString(body, i)
+		if keyEnd < 0 {
+			return found
+		}
+		k := body[keyStart : keyEnd-1]
+
+		i = skipJSONSpace(body, keyEnd)
+		if i >= len(body) || body[i] != ':' {
+			return found
+		}
+		i = skipJSONSpace(body, i+1)
+
+		end := skipJSONValue(body, i)
+		if bytes.Equal(k, key) {
+			if end < 0 {
+				return body[i:] // unterminated; callers check its shape
+			}
+			found = body[i:end]
+		}
+		if end < 0 {
+			return found
+		}
+		i = end
 	}
 }
 

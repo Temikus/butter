@@ -143,28 +143,150 @@ type ProviderConfig struct {
 	ModelMap       map[string]string `yaml:"model_map,omitempty"`       // Anthropic→Bedrock model ID overrides
 	APIVersion     string            `yaml:"api_version,omitempty"`     // API version query param (Azure OpenAI)
 
-	// Vertex AI fields. CredentialsEnv takes a variable's name, read at
+	// Vertex AI fields; Models, DropParams and AllowUnlistedModels also
+	// apply to Bedrock. CredentialsEnv takes a variable's name, read at
 	// startup. Do not write ${VAR} there: Load expands it, and key JSON
 	// expanded into YAML fails to parse. Set exactly one of CredentialsEnv
 	// and CredentialsFile.
 	Project             string                 `yaml:"project,omitempty"`
 	CredentialsEnv      string                 `yaml:"credentials_env,omitempty"`
 	CredentialsFile     string                 `yaml:"credentials_file,omitempty"`
-	Models              map[string]VertexModel `yaml:"models,omitempty"` // by client-facing alias
+	Models              map[string]ModelConfig `yaml:"models,omitempty"` // by client-facing alias (Vertex, Bedrock)
 	SafetySettings      []map[string]any       `yaml:"safety_settings,omitempty"`
 	SafetySettingsMode  string                 `yaml:"safety_settings_mode,omitempty"` // "default" | "enforce"
 	DropParams          []string               `yaml:"drop_params,omitempty"`
 	AllowUnlistedModels bool                   `yaml:"allow_unlisted_models,omitempty"`
+	CacheControlMode    string                 `yaml:"cache_control_mode,omitempty"` // Bedrock: "soft" (default) | "strict"
+
+	// Bedrock only. Timeout, when set, gives Bedrock its own HTTP client
+	// with this idle timeout in place of server.write_timeout's. MaxAttempts
+	// is the AWS SDK's attempts per call (default 3), each of which
+	// retry_on may repeat. ThinkingBudgets overrides budget_tokens per
+	// reasoning_effort level for Claude older than 4.6.
+	Timeout         time.Duration  `yaml:"timeout,omitempty"`
+	MaxAttempts     *int           `yaml:"max_attempts,omitempty"`
+	ThinkingBudgets map[string]int `yaml:"thinking_budgets,omitempty"`
+
+	// Old Bedrock alias key names, parsed only to reject them here.
+	DeprecatedModelID    string   `yaml:"model_id,omitempty"`
+	DeprecatedRegion     string   `yaml:"aws_region_name,omitempty"`
+	DeprecatedDropParams []string `yaml:"additional_drop_params,omitempty"`
 }
 
-// VertexModel is one alias of a Vertex provider. An absent field inherits
-// the provider value; a set one replaces it, so an empty list clears it.
-type VertexModel struct {
-	ID                 string           `yaml:"id"` // upstream model, optionally "publisher/model"
+// DeprecatedKeysSet returns the old alias key names set at provider level,
+// with the key to use instead.
+func (p *ProviderConfig) DeprecatedKeysSet() []DeprecatedKey {
+	var keys []DeprecatedKey
+	if p.DeprecatedModelID != "" {
+		keys = append(keys, DeprecatedKey{Old: "model_id", New: "inference_profile"})
+	}
+	if p.DeprecatedRegion != "" {
+		keys = append(keys, DeprecatedKey{Old: "aws_region_name", New: "region"})
+	}
+	if p.DeprecatedDropParams != nil {
+		keys = append(keys, DeprecatedKey{Old: "additional_drop_params", New: "drop_params"})
+	}
+	return keys
+}
+
+// ModelConfig is one alias of a Vertex or Bedrock provider. An absent field
+// inherits the provider value; a set one replaces it, so an empty list
+// clears it. Each provider type rejects the fields it does not use.
+type ModelConfig struct {
+	ID                 string           `yaml:"id"` // Vertex: model, optionally "publisher/model". Bedrock: model or system inference profile ID.
 	Region             string           `yaml:"region,omitempty"`
-	SafetySettings     []map[string]any `yaml:"safety_settings,omitempty"`
-	SafetySettingsMode string           `yaml:"safety_settings_mode,omitempty"`
+	SafetySettings     []map[string]any `yaml:"safety_settings,omitempty"`      // Vertex
+	SafetySettingsMode string           `yaml:"safety_settings_mode,omitempty"` // Vertex
 	DropParams         []string         `yaml:"drop_params,omitempty"`
+	// InferenceProfile (Bedrock) is an inference profile ID or ARN, sent as
+	// the model ID in place of ID. The model family is still read from ID.
+	InferenceProfile string `yaml:"inference_profile,omitempty"`
+	// Bedrock only. CacheControlMode inherits the provider value;
+	// StructuredOutput ("native" | "tool") defaults by model family.
+	CacheControlMode            string                `yaml:"cache_control_mode,omitempty"`
+	StructuredOutput            string                `yaml:"structured_output,omitempty"`
+	CacheControlInjectionPoints []CacheInjectionPoint `yaml:"cache_control_injection_points,omitempty"`
+	// ForcedToolChoice ("native" | "auto") sends a forced tool_choice as
+	// Converse auto. RequestInjectionPoints lets a request body's
+	// cache_control_injection_points replace the alias's.
+	ForcedToolChoice       string `yaml:"forced_tool_choice,omitempty"`
+	RequestInjectionPoints bool   `yaml:"request_injection_points,omitempty"`
+
+	// Deprecated Bedrock key names; UseDeprecatedKeys moves them to the
+	// fields above.
+	DeprecatedModelID    string   `yaml:"model_id,omitempty"`               // inference_profile
+	DeprecatedRegion     string   `yaml:"aws_region_name,omitempty"`        // region
+	DeprecatedDropParams []string `yaml:"additional_drop_params,omitempty"` // drop_params
+}
+
+// CacheInjectionPoint is a cache marker butter adds to each chat request
+// for a Bedrock alias.
+type CacheInjectionPoint struct {
+	Location string `yaml:"location"`       // "message" | "tool_config"
+	Role     string `yaml:"role,omitempty"` // message points
+	// Index is any so a non-integer value is a startup error that names
+	// the point, not a YAML parse error.
+	Index   any           `yaml:"index,omitempty"`
+	Control *CacheControl `yaml:"control,omitempty"` // default {type: ephemeral}
+}
+
+// CacheControl is a cache marker.
+type CacheControl struct {
+	Type string `yaml:"type"`
+	TTL  string `yaml:"ttl,omitempty"` // "5m" | "1h"
+}
+
+// DeprecatedKey is an old alias key name and the key that replaces it.
+type DeprecatedKey struct{ Old, New string }
+
+// DeprecatedKeysSet returns the old key names the alias sets.
+func (m *ModelConfig) DeprecatedKeysSet() []string {
+	var keys []string
+	if m.DeprecatedModelID != "" {
+		keys = append(keys, "model_id")
+	}
+	if m.DeprecatedRegion != "" {
+		keys = append(keys, "aws_region_name")
+	}
+	if m.DeprecatedDropParams != nil {
+		keys = append(keys, "additional_drop_params")
+	}
+	return keys
+}
+
+// UseDeprecatedKeys moves values set under old key names to their
+// replacements and returns the old keys it moved. An alias that sets both
+// keys of one pair is an error, even when the values are equal.
+func (m *ModelConfig) UseDeprecatedKeys() ([]DeprecatedKey, error) {
+	var used []DeprecatedKey
+	both := func(k DeprecatedKey) error {
+		return fmt.Errorf("%q and %q are both set; keep %q", k.Old, k.New, k.New)
+	}
+	if m.DeprecatedModelID != "" {
+		k := DeprecatedKey{Old: "model_id", New: "inference_profile"}
+		if m.InferenceProfile != "" {
+			return nil, both(k)
+		}
+		m.InferenceProfile, m.DeprecatedModelID = m.DeprecatedModelID, ""
+		used = append(used, k)
+	}
+	if m.DeprecatedRegion != "" {
+		k := DeprecatedKey{Old: "aws_region_name", New: "region"}
+		if m.Region != "" {
+			return nil, both(k)
+		}
+		m.Region, m.DeprecatedRegion = m.DeprecatedRegion, ""
+		used = append(used, k)
+	}
+	if m.DeprecatedDropParams != nil {
+		k := DeprecatedKey{Old: "additional_drop_params", New: "drop_params"}
+		if m.DropParams != nil {
+			return nil, both(k)
+		}
+		m.DropParams, m.DeprecatedDropParams = m.DeprecatedDropParams, nil
+		used = append(used, k)
+	}
+	return used, nil
 }
 
 type KeyConfig struct {

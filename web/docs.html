@@ -59,8 +59,9 @@
       <ul class="docs-group">
         <li class="eyebrow">Guides</li>
         <li><a href="#routing">Routing &amp; failover</a></li>
-        <li><a href="https://github.com/temikus/butter/blob/main/config.example.yaml#L179">App keys</a></li>
+        <li><a href="https://github.com/temikus/butter/blob/main/config.example.yaml#L252">App keys</a></li>
         <li><a href="https://github.com/temikus/butter#drop-in-replacement">Anthropic &amp; Bedrock</a></li>
+        <li><a href="#bedrock">AWS Bedrock</a></li>
         <li><a href="https://github.com/temikus/butter#features">Observability</a></li>
         <li><a href="#caching">Caching</a></li>
         <li><a href="https://github.com/temikus/butter/tree/main/plugins/example-wasm">WASM plugins</a></li>
@@ -144,6 +145,50 @@
         </div>
       </section>
 
+      <section class="doc-section" id="bedrock">
+        <h2>AWS Bedrock</h2>
+        <p>Bedrock serves Claude and Nova chat through Converse, and Cohere and Titan embeddings through InvokeModel. Each alias names its model or inference profile and its own region. Clients send the alias as <code>model</code>; an unlisted name is a 404 unless <code>allow_unlisted_models</code> is on.</p>
+        <div class="code-window">
+          <div class="window-bar">
+            <span class="window-title">config.yaml</span>
+            <button class="copy-btn" type="button">Copy</button>
+          </div>
+<pre class="code">providers:
+  bedrock:
+    region: us-east-1        <span class="c"># default for the aliases</span>
+    max_attempts: 1          <span class="c"># leave retries to failover</span>
+    models:
+      claude-sonnet:
+        id: us.anthropic.claude-sonnet-5-5
+      nova-lite:
+        id: us.amazon.nova-2-lite-v1:0
+        region: us-west-2
+      embed-cohere:
+        id: cohere.embed-v4:0
+        inference_profile: arn:aws:bedrock:us-west-2:&lt;account-id&gt;:application-inference-profile/&lt;profile-id&gt;
+        region: us-west-2    <span class="c"># must match the ARN</span>
+
+routing:
+  models:
+    claude-sonnet: {providers: [bedrock]}</pre>
+        </div>
+        <table class="fields">
+          <thead><tr><th>Field</th><th>Type</th><th>Description</th></tr></thead>
+          <tbody>
+            <tr><td>models.&lt;alias&gt;.id</td><td>string</td><td>Foundation model or system inference profile ID. It also sets the model family.</td></tr>
+            <tr><td>models.&lt;alias&gt;.inference_profile</td><td>string</td><td>Inference profile ID or ARN, sent in place of <code>id</code>.</td></tr>
+            <tr><td>region</td><td>string</td><td>AWS region. An alias value overrides the provider's.</td></tr>
+            <tr><td>drop_params</td><td>string[]</td><td>Request fields removed before translation. An unsupported field is a <code>400</code> unless listed.</td></tr>
+            <tr><td>structured_output</td><td>enum</td><td><code>native</code> or <code>tool</code>. Defaults to <code>tool</code> for Nova and Claude older than 4.5.</td></tr>
+            <tr><td>cache_control_mode</td><td>enum</td><td><code>soft</code> (default) drops a cache marker the model family cannot take. <code>strict</code> answers <code>400</code>.</td></tr>
+            <tr><td>cache_control_injection_points</td><td>list</td><td>Cache markers Butter adds to each chat request for the alias.</td></tr>
+            <tr><td>timeout</td><td>duration</td><td>Idle timeout for Bedrock calls, in place of <code>server.write_timeout</code>.</td></tr>
+            <tr><td>max_attempts</td><td>int</td><td>AWS SDK attempts per call (default 3). Failover retries repeat each, so the counts multiply.</td></tr>
+          </tbody>
+        </table>
+        <p>Reasoning, prompt caching, the forced-tool fallback, embeddings limits, old key names and every field: <a class="link-underline" href="https://github.com/temikus/butter#aws-bedrock">README, AWS Bedrock</a>.</p>
+      </section>
+
       <section class="doc-section" id="caching">
         <h2>Caching</h2>
         <p>Non-streaming requests with <code>temperature</code> 0 or unset are cached, keyed on provider, model, messages, and parameters. Use the in-memory LRU for a single instance, or Redis to share the cache across replicas.</p>
@@ -205,7 +250,7 @@
           <span>← Previous</span>
           <strong>Installation</strong>
         </a>
-        <a href="https://github.com/temikus/butter/blob/main/config.example.yaml#L179" class="next">
+        <a href="https://github.com/temikus/butter/blob/main/config.example.yaml#L252" class="next">
           <span>Next →</span>
           <strong>App keys</strong>
         </a>
@@ -217,6 +262,7 @@
       <ul>
         <li><a href="#providers" class="active">Providers</a></li>
         <li><a href="#routing">Routing</a></li>
+        <li><a href="#bedrock">AWS Bedrock</a></li>
         <li><a href="#caching">Caching</a></li>
         <li><a href="#server-limits">Server limits</a></li>
       </ul>

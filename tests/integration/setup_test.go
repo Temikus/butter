@@ -56,6 +56,7 @@ type serverCfg struct {
 	maxReqBytes    int64         // 0 → server default applies
 	plugins        []plugin.Plugin
 	vertex         map[string]vertex.Config // provider name → config
+	bedrock        *bedrock.Config          // the "bedrock" provider, built with NewFromConfig
 	logOut         io.Writer                // nil discards server logs
 }
 
@@ -109,6 +110,13 @@ func (c *serverCfg) withVertex(name string, cfg vertex.Config) *serverCfg {
 		c.vertex = make(map[string]vertex.Config)
 	}
 	c.vertex[name] = cfg
+	return c
+}
+
+// withBedrock registers the "bedrock" provider from cfg. Point cfg.AWS at a
+// bedrocktest server with its AWSConfig. It replaces withProvider("bedrock", ...).
+func (c *serverCfg) withBedrock(cfg bedrock.Config) *serverCfg {
+	c.bedrock = &cfg
 	return c
 }
 
@@ -167,6 +175,16 @@ func (c *serverCfg) build(t testing.TB) *httptest.Server {
 		t.Cleanup(func() { _ = p.Close() })
 		registry.Register(p)
 		provCfgs[name] = config.ProviderConfig{Type: "vertex", BaseURL: vcfg.BaseURL}
+	}
+
+	// Bedrock signs with the AWS credentials in cfg.AWS; it has no keys.
+	if c.bedrock != nil {
+		p, err := bedrock.NewFromConfig(*c.bedrock)
+		if err != nil {
+			t.Fatalf("bedrock provider: %v", err)
+		}
+		registry.Register(p)
+		provCfgs["bedrock"] = config.ProviderConfig{}
 	}
 
 	models := make(map[string]config.ModelRoute)

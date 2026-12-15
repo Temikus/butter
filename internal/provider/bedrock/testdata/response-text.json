@@ -1,0 +1,14 @@
+{
+  "output": {
+    "message": {
+      "role": "assistant",
+      "content": [
+        {"text": "Hello, \"world\".\n"},
+        {"text": "Bye."}
+      ]
+    }
+  },
+  "stopReason": "end_turn",
+  "usage": {"inputTokens": 12, "outputTokens": 5, "totalTokens": 17},
+  "metrics": {"latencyMs": 230}
+}

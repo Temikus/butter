@@ -1,0 +1,9 @@
+{
+  "id": "836a33cc-61ec-4e65-afaf-c4628171a315",
+  "embeddings": [
+    [0.0135, -0.0272, 0.0418, 0.0061],
+    [0.0047, 0.0189, -0.0333, 0.0102]
+  ],
+  "response_type": "embeddings_floats",
+  "texts": ["hello world", "this is a test"]
+}

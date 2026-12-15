@@ -560,3 +560,215 @@ providers:
 		}
 	}
 }
+
+func TestBedrockAliasFields(t *testing.T) {
+	path := writeTestConfig(t, `
+providers:
+  bedrock:
+    region: us-east-1
+    drop_params: [logprobs]
+    allow_unlisted_models: true
+    models:
+      claude-sonnet:
+        id: us.anthropic.claude-sonnet-5-5
+      embed:
+        id: cohere.embed-v4:0
+        inference_profile: arn:aws:bedrock:us-west-2:111122223333:application-inference-profile/EXAMPLE
+        region: us-west-2
+        drop_params: []
+      legacy:
+        id: amazon.nova-2-lite-v1:0
+        model_id: us.amazon.nova-2-lite-v1:0
+        aws_region_name: us-west-2
+        additional_drop_params: [encoding_format]
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	b := cfg.Providers["bedrock"]
+	if b.Region != "us-east-1" || !b.AllowUnlistedModels || strings.Join(b.DropParams, ",") != "logprobs" {
+		t.Errorf("provider fields not parsed: %+v", b)
+	}
+	if c := b.Models["claude-sonnet"]; c.ID != "us.anthropic.claude-sonnet-5-5" || c.InferenceProfile != "" || c.DropParams != nil {
+		t.Errorf("claude-sonnet = %+v", c)
+	}
+	e := b.Models["embed"]
+	if e.InferenceProfile != "arn:aws:bedrock:us-west-2:111122223333:application-inference-profile/EXAMPLE" || e.Region != "us-west-2" {
+		t.Errorf("embed = %+v", e)
+	}
+	if e.DropParams == nil || len(e.DropParams) != 0 {
+		t.Errorf("explicit empty drop_params = %#v, want empty non-nil", e.DropParams)
+	}
+	l := b.Models["legacy"]
+	if l.DeprecatedModelID != "us.amazon.nova-2-lite-v1:0" || l.DeprecatedRegion != "us-west-2" ||
+		strings.Join(l.DeprecatedDropParams, ",") != "encoding_format" {
+		t.Errorf("deprecated keys not parsed: %+v", l)
+	}
+}
+
+func TestUseDeprecatedKeys(t *testing.T) {
+	m := ModelConfig{
+		ID:                   "amazon.nova-2-lite-v1:0",
+		DeprecatedModelID:    "us.amazon.nova-2-lite-v1:0",
+		DeprecatedRegion:     "us-west-2",
+		DeprecatedDropParams: []string{},
+	}
+	used, err := m.UseDeprecatedKeys()
+	if err != nil {
+		t.Fatalf("UseDeprecatedKeys: %v", err)
+	}
+	want := []DeprecatedKey{
+		{Old: "model_id", New: "inference_profile"},
+		{Old: "aws_region_name", New: "region"},
+		{Old: "additional_drop_params", New: "drop_params"},
+	}
+	if !reflect.DeepEqual(used, want) {
+		t.Errorf("used = %v, want %v", used, want)
+	}
+	if m.InferenceProfile != "us.amazon.nova-2-lite-v1:0" || m.Region != "us-west-2" || m.DropParams == nil || len(m.DropParams) != 0 {
+		t.Errorf("values not moved: %+v", m)
+	}
+	if len(m.DeprecatedKeysSet()) != 0 {
+		t.Errorf("old keys still set after move: %v", m.DeprecatedKeysSet())
+	}
+
+	none := ModelConfig{ID: "x", Region: "us-east-1"}
+	if used, err := none.UseDeprecatedKeys(); err != nil || used != nil {
+		t.Errorf("no old keys: used = %v, err = %v", used, err)
+	}
+}
+
+func TestUseDeprecatedKeysBothSet(t *testing.T) {
+	tests := []struct {
+		name string
+		m    ModelConfig
+		want string
+	}{
+		{"model_id", ModelConfig{InferenceProfile: "p", DeprecatedModelID: "p"}, `"model_id" and "inference_profile"`},
+		{"aws_region_name", ModelConfig{Region: "us-east-1", DeprecatedRegion: "us-east-1"}, `"aws_region_name" and "region"`},
+		{"additional_drop_params", ModelConfig{DropParams: []string{}, DeprecatedDropParams: []string{}}, `"additional_drop_params" and "drop_params"`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := tt.m.UseDeprecatedKeys()
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("error = %v, want it to contain %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestDeprecatedKeysSet(t *testing.T) {
+	m := ModelConfig{DeprecatedRegion: "us-east-1", DeprecatedDropParams: []string{}}
+	if got := strings.Join(m.DeprecatedKeysSet(), ","); got != "aws_region_name,additional_drop_params" {
+		t.Errorf("DeprecatedKeysSet = %q", got)
+	}
+}
+
+func TestProviderDeprecatedKeys(t *testing.T) {
+	path := writeTestConfig(t, `
+providers:
+  bedrock:
+    model_id: p
+    aws_region_name: us-west-2
+    additional_drop_params: []
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	b := cfg.Providers["bedrock"]
+	want := []DeprecatedKey{
+		{Old: "model_id", New: "inference_profile"},
+		{Old: "aws_region_name", New: "region"},
+		{Old: "additional_drop_params", New: "drop_params"},
+	}
+	if got := b.DeprecatedKeysSet(); !reflect.DeepEqual(got, want) {
+		t.Errorf("DeprecatedKeysSet = %v, want %v", got, want)
+	}
+	if b.Region != "" {
+		t.Errorf("aws_region_name moved to region: %q", b.Region)
+	}
+	var none ProviderConfig
+	if got := none.DeprecatedKeysSet(); got != nil {
+		t.Errorf("no old keys: %v", got)
+	}
+}
+
+func TestBedrockCacheFields(t *testing.T) {
+	path := writeTestConfig(t, `
+providers:
+  bedrock:
+    cache_control_mode: strict
+    models:
+      nova-2-lite:
+        id: amazon.nova-2-lite-v1:0
+        cache_control_mode: soft
+        structured_output: tool
+        cache_control_injection_points:
+          - location: message
+            role: system
+          - location: message
+            index: -1
+            control: {type: ephemeral, ttl: 1h}
+          - location: message
+            index: "1"
+          - location: tool_config
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	b := cfg.Providers["bedrock"]
+	if b.CacheControlMode != "strict" {
+		t.Errorf("provider cache_control_mode = %q", b.CacheControlMode)
+	}
+	m := b.Models["nova-2-lite"]
+	if m.CacheControlMode != "soft" || m.StructuredOutput != "tool" {
+		t.Errorf("alias fields = %+v", m)
+	}
+	want := []CacheInjectionPoint{
+		{Location: "message", Role: "system"},
+		{Location: "message", Index: -1, Control: &CacheControl{Type: "ephemeral", TTL: "1h"}},
+		{Location: "message", Index: "1"}, // kept as written; startup rejects it
+		{Location: "tool_config"},
+	}
+	if !reflect.DeepEqual(m.CacheControlInjectionPoints, want) {
+		t.Errorf("points = %#v, want %#v", m.CacheControlInjectionPoints, want)
+	}
+}
+
+func TestBedrockClientAndToolFields(t *testing.T) {
+	path := writeTestConfig(t, `
+providers:
+  bedrock:
+    timeout: 200ms
+    max_attempts: 1
+    thinking_budgets: {low: 2000, max: 32000}
+    models:
+      sonnet:
+        id: us.anthropic.claude-sonnet-5-5
+        forced_tool_choice: auto
+        request_injection_points: true
+      nova:
+        id: amazon.nova-2-lite-v1:0
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	b := cfg.Providers["bedrock"]
+	if b.Timeout != 200*time.Millisecond || b.MaxAttempts == nil || *b.MaxAttempts != 1 {
+		t.Errorf("timeout %v, max_attempts %v", b.Timeout, b.MaxAttempts)
+	}
+	if !reflect.DeepEqual(b.ThinkingBudgets, map[string]int{"low": 2000, "max": 32000}) {
+		t.Errorf("thinking_budgets = %v", b.ThinkingBudgets)
+	}
+	if m := b.Models["sonnet"]; m.ForcedToolChoice != "auto" || !m.RequestInjectionPoints {
+		t.Errorf("sonnet = %+v", m)
+	}
+	if m := b.Models["nova"]; m.ForcedToolChoice != "" || m.RequestInjectionPoints {
+		t.Errorf("nova = %+v", m)
+	}
+}

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/smithy-go/logging"
 
 	"github.com/temikus/butter/internal/appkey"
 	"github.com/temikus/butter/internal/cache"
@@ -325,6 +326,9 @@ func registerOthers(registry *provider.Registry, providers map[string]config.Pro
 		if fixedNameProviders[typ] && name != typ {
 			return fmt.Errorf("provider %q: type %q must be named %q", name, typ, typ)
 		}
+		if key := bedrockOnlyProviderKey(provCfg); key != "" && typ != "bedrock" && typ != "vertex" {
+			return fmt.Errorf("provider %q: %q is not supported", name, key) // vertex: newVertexProvider
+		}
 		switch typ {
 		case "openrouter":
 			registry.Register(openrouter.New(provCfg.BaseURL, httpClient))
@@ -345,18 +349,11 @@ func registerOthers(registry *provider.Registry, providers map[string]config.Pro
 		case "perplexity":
 			registry.Register(perplexity.New(provCfg.BaseURL, httpClient))
 		case "bedrock":
-			opts := []func(*awsconfig.LoadOptions) error{}
-			if provCfg.Region != "" {
-				opts = append(opts, awsconfig.WithRegion(provCfg.Region))
-			}
-			if provCfg.AWSProfile != "" {
-				opts = append(opts, awsconfig.WithSharedConfigProfile(provCfg.AWSProfile))
-			}
-			awsCfg, err := awsconfig.LoadDefaultConfig(context.Background(), opts...)
+			p, err := newBedrockProvider(name, provCfg, httpClient, logger)
 			if err != nil {
-				return fmt.Errorf("provider %q: loading AWS config: %w", name, err)
+				return err
 			}
-			registry.Register(bedrock.New(awsCfg, provCfg.ModelMap))
+			registry.Register(p)
 		case "azureopenai":
 			if provCfg.APIVersion == "" {
 				return fmt.Errorf("provider %q: azureopenai requires api_version", name)
@@ -402,12 +399,36 @@ func newVertexProvider(name string, provCfg config.ProviderConfig, httpClient *h
 	if len(provCfg.Keys) > 0 {
 		return nil, fmt.Errorf("vertex provider %q: keys are not supported; the service-account credential authenticates", name)
 	}
+	if key := bedrockOnlyProviderKey(provCfg); key != "" {
+		return nil, fmt.Errorf("vertex provider %q: %q is not supported", name, key)
+	}
+	if old := provCfg.DeprecatedKeysSet(); len(old) > 0 {
+		return nil, fmt.Errorf("vertex provider %q: %q is not supported", name, old[0].Old)
+	}
 	safety, err := safetyJSON(provCfg.SafetySettings)
 	if err != nil {
 		return nil, fmt.Errorf("vertex provider %q: safety_settings: %w", name, err)
 	}
 	models := make(map[string]vertex.ModelConfig, len(provCfg.Models))
 	for alias, m := range provCfg.Models {
+		for _, f := range []struct {
+			key string
+			set bool
+		}{
+			{"inference_profile", m.InferenceProfile != ""},
+			{"cache_control_mode", m.CacheControlMode != ""},
+			{"structured_output", m.StructuredOutput != ""},
+			{"cache_control_injection_points", m.CacheControlInjectionPoints != nil},
+			{"forced_tool_choice", m.ForcedToolChoice != ""},
+			{"request_injection_points", m.RequestInjectionPoints},
+		} {
+			if f.set {
+				return nil, fmt.Errorf("vertex provider %q: model %q: %q is not supported", name, alias, f.key)
+			}
+		}
+		if old := m.DeprecatedKeysSet(); len(old) > 0 {
+			return nil, fmt.Errorf("vertex provider %q: model %q: %q is not supported", name, alias, old[0])
+		}
 		ms, err := safetyJSON(m.SafetySettings)
 		if err != nil {
 			return nil, fmt.Errorf("vertex provider %q: model %q: safety_settings: %w", name, alias, err)
@@ -434,6 +455,195 @@ func newVertexProvider(name string, provCfg config.ProviderConfig, httpClient *h
 		AllowUnlistedModels: provCfg.AllowUnlistedModels,
 		Logger:              logger,
 	}, httpClient)
+}
+
+// newBedrockProvider maps a config entry to bedrock.Config, moving the
+// deprecated alias keys to their replacements with one warning per use.
+// bedrock.NewFromConfig checks aliases, regions and cache settings. Calls go
+// through httpClient, so its idle timeout bounds a stalled upstream.
+func newBedrockProvider(name string, provCfg config.ProviderConfig, httpClient *http.Client, logger *slog.Logger) (*bedrock.Provider, error) {
+	if err := checkBedrockProviderKeys(provCfg); err != nil {
+		return nil, fmt.Errorf("bedrock provider %q: %w", name, err)
+	}
+	aliases := make([]string, 0, len(provCfg.Models))
+	for alias := range provCfg.Models {
+		aliases = append(aliases, alias)
+	}
+	slices.Sort(aliases) // stable warning order
+	models := make(map[string]bedrock.ModelConfig, len(aliases))
+	for _, alias := range aliases {
+		mc, err := bedrockModelConfig(name, alias, provCfg.Models[alias], logger)
+		if err != nil {
+			return nil, err
+		}
+		models[alias] = mc
+	}
+	awsCfg, err := awsconfig.LoadDefaultConfig(context.Background(), bedrockAWSOptions(name, provCfg, httpClient, logger)...)
+	if err != nil {
+		return nil, fmt.Errorf("provider %q: loading AWS config: %w", name, err)
+	}
+	p, err := bedrock.NewFromConfig(bedrock.Config{
+		AWS:                 awsCfg,
+		Region:              provCfg.Region,
+		ModelMap:            provCfg.ModelMap,
+		Models:              models,
+		DropParams:          provCfg.DropParams,
+		AllowUnlistedModels: provCfg.AllowUnlistedModels,
+		CacheControlMode:    provCfg.CacheControlMode,
+		ThinkingBudgets:     provCfg.ThinkingBudgets,
+		Warn: func(alias, msg string) {
+			logger.Warn(fmt.Sprintf("provider %q model %q: %s", name, alias, msg))
+		},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("bedrock provider %q: %w", name, err)
+	}
+	for _, alias := range aliases {
+		if provCfg.Models[alias].ForcedToolChoice == "auto" {
+			logger.Info(fmt.Sprintf(`provider %q model %q: forced_tool_choice "auto": a tool_choice of required or a named function is sent as auto`, name, alias))
+		}
+	}
+	return p, nil
+}
+
+// bedrockModelConfig maps one alias, logging a warning per deprecated key.
+func bedrockModelConfig(name, alias string, m config.ModelConfig, logger *slog.Logger) (bedrock.ModelConfig, error) {
+	if m.SafetySettings != nil || m.SafetySettingsMode != "" {
+		key := "safety_settings"
+		if m.SafetySettings == nil {
+			key = "safety_settings_mode"
+		}
+		return bedrock.ModelConfig{}, fmt.Errorf("bedrock provider %q: model %q: %q is not supported", name, alias, key)
+	}
+	used, err := m.UseDeprecatedKeys()
+	if err != nil {
+		return bedrock.ModelConfig{}, fmt.Errorf("bedrock provider %q: model %q: %w", name, alias, err)
+	}
+	for _, k := range used {
+		logger.Warn(fmt.Sprintf("provider %q model %q: %q is deprecated, use %q", name, alias, k.Old, k.New))
+	}
+	points, err := injectionPoints(m.CacheControlInjectionPoints)
+	if err != nil {
+		return bedrock.ModelConfig{}, fmt.Errorf("bedrock provider %q: model %q: %w", name, alias, err)
+	}
+	return bedrock.ModelConfig{
+		ID:                          m.ID,
+		InferenceProfile:            m.InferenceProfile,
+		Region:                      m.Region,
+		DropParams:                  m.DropParams,
+		CacheControlMode:            m.CacheControlMode,
+		StructuredOutput:            m.StructuredOutput,
+		CacheControlInjectionPoints: points,
+		ForcedToolChoice:            m.ForcedToolChoice,
+		RequestInjectionPoints:      m.RequestInjectionPoints,
+	}, nil
+}
+
+// bedrockAWSOptions builds the SDK load options. A provider timeout gives
+// Bedrock its own client in place of the shared one.
+func bedrockAWSOptions(name string, provCfg config.ProviderConfig, httpClient *http.Client, logger *slog.Logger) []func(*awsconfig.LoadOptions) error {
+	if provCfg.Timeout > 0 {
+		httpClient = provider.NewHTTPClient(provCfg.Timeout)
+	}
+	opts := []func(*awsconfig.LoadOptions) error{
+		awsconfig.WithHTTPClient(httpClient),
+		awsconfig.WithLogger(sdkLogger(logger, name)),
+	}
+	if provCfg.MaxAttempts != nil {
+		opts = append(opts, awsconfig.WithRetryMaxAttempts(*provCfg.MaxAttempts))
+	}
+	if provCfg.Region != "" {
+		opts = append(opts, awsconfig.WithRegion(provCfg.Region))
+	}
+	if provCfg.AWSProfile != "" {
+		opts = append(opts, awsconfig.WithSharedConfigProfile(provCfg.AWSProfile))
+	}
+	return opts
+}
+
+// bedrockOnlyProviderKey returns the first Bedrock-only provider key set,
+// or "".
+func bedrockOnlyProviderKey(provCfg config.ProviderConfig) string {
+	switch {
+	case provCfg.CacheControlMode != "":
+		return "cache_control_mode"
+	case provCfg.Timeout != 0:
+		return "timeout"
+	case provCfg.MaxAttempts != nil:
+		return "max_attempts"
+	case provCfg.ThinkingBudgets != nil:
+		return "thinking_budgets"
+	}
+	return ""
+}
+
+// sdkLogger sends AWS SDK log lines to slog instead of stderr: SDK
+// warnings stay warnings, everything else is debug.
+func sdkLogger(logger *slog.Logger, name string) logging.Logger {
+	return logging.LoggerFunc(func(c logging.Classification, format string, v ...any) {
+		level := slog.LevelDebug
+		if c == logging.Warn {
+			level = slog.LevelWarn
+		}
+		logger.Log(context.Background(), level, fmt.Sprintf(format, v...), "provider", name, "source", "aws-sdk")
+	})
+}
+
+// checkBedrockProviderKeys rejects provider-level keys Bedrock does not use,
+// including the old alias key names.
+func checkBedrockProviderKeys(provCfg config.ProviderConfig) error {
+	if old := provCfg.DeprecatedKeysSet(); len(old) > 0 {
+		k := old[0]
+		use := fmt.Sprintf("%q", k.New)
+		if k.Old == "model_id" {
+			use += " on an alias" // inference_profile has no provider-level form
+		}
+		return fmt.Errorf("%q is not supported at provider level, use %s", k.Old, use)
+	}
+	for _, f := range []struct {
+		key string
+		set bool
+	}{
+		{"safety_settings", provCfg.SafetySettings != nil},
+		{"safety_settings_mode", provCfg.SafetySettingsMode != ""},
+		{"project", provCfg.Project != ""},
+		{"credentials_env", provCfg.CredentialsEnv != ""},
+		{"credentials_file", provCfg.CredentialsFile != ""},
+	} {
+		if f.set {
+			return fmt.Errorf("%q is not supported", f.key)
+		}
+	}
+	if provCfg.Timeout < 0 {
+		return fmt.Errorf("%q must not be negative", "timeout")
+	}
+	if provCfg.MaxAttempts != nil && *provCfg.MaxAttempts < 1 {
+		return fmt.Errorf("%q must be 1 or more, not %d", "max_attempts", *provCfg.MaxAttempts)
+	}
+	return nil
+}
+
+// injectionPoints maps config points to bedrock's, checking that each
+// index is an integer. bedrock.NewFromConfig checks the rest.
+func injectionPoints(points []config.CacheInjectionPoint) ([]bedrock.InjectionPoint, error) {
+	if points == nil {
+		return nil, nil
+	}
+	out := make([]bedrock.InjectionPoint, len(points))
+	for i, ip := range points {
+		out[i] = bedrock.InjectionPoint{Location: ip.Location, Role: ip.Role}
+		if ip.Index != nil {
+			n, ok := ip.Index.(int)
+			if !ok {
+				return nil, fmt.Errorf("cache_control_injection_points[%d]: index must be an integer, not %v", i, ip.Index)
+			}
+			out[i].Index = &n
+		}
+		if c := ip.Control; c != nil {
+			out[i].Control = &bedrock.CacheControl{Type: c.Type, TTL: c.TTL}
+		}
+	}
+	return out, nil
 }
 
 // safetyJSON keeps nil as nil (inherit) and an empty list as [] (clear).

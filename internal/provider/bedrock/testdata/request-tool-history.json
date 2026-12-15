@@ -1,0 +1,30 @@
+{
+  "alias": {"id": "us.anthropic.claude-sonnet-5-5"},
+  "openai": {
+    "model": "m",
+    "messages": [
+      {"role": "user", "content": "Weather in Paris?"},
+      {"role": "assistant", "content": null, "tool_calls": [
+        {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}}
+      ]},
+      {"role": "tool", "tool_call_id": "call_1", "content": "18C"},
+      {"role": "user", "content": "Summarise."}
+    ]
+  },
+  "include_usage": false,
+  "converse": {
+    "toolConfig": {
+      "tools": [{"toolSpec": {"name": "get_weather", "inputSchema": {"json": {"type": "object"}}}}]
+    },
+    "messages": [
+      {"role": "user", "content": [{"text": "Weather in Paris?"}]},
+      {"role": "assistant", "content": [
+        {"toolUse": {"toolUseId": "call_1", "name": "get_weather", "input": {"city": "Paris"}}}
+      ]},
+      {"role": "user", "content": [
+        {"toolResult": {"toolUseId": "call_1", "content": [{"text": "18C"}]}},
+        {"text": "Summarise."}
+      ]}
+    ]
+  }
+}

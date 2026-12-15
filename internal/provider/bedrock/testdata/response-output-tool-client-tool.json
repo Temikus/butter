@@ -1,0 +1,15 @@
+{
+  "output": {
+    "message": {
+      "role": "assistant",
+      "content": [
+        {"text": "Checking first."},
+        {"toolUse": {"toolUseId": "tooluse_o", "name": "butter_structured_output", "input": {"city":"Paris"}}},
+        {"toolUse": {"toolUseId": "tooluse_w", "name": "get_weather", "input": {"city":"Paris"}}}
+      ]
+    }
+  },
+  "stopReason": "tool_use",
+  "usage": {"inputTokens": 60, "outputTokens": 25, "totalTokens": 85},
+  "metrics": {"latencyMs": 320}
+}

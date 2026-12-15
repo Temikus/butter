@@ -1,0 +1,24 @@
+{
+  "alias": {"id": "us.anthropic.claude-sonnet-5-5"},
+  "openai": {
+    "model": "m",
+    "messages": [
+      {"role": "user", "content": [
+        {"type": "text", "text": "What is in these?"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+        {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,/9j/4A==", "detail": "high"}, "cache_control": {"type": "ephemeral"}}
+      ]}
+    ]
+  },
+  "include_usage": false,
+  "converse": {
+    "messages": [
+      {"role": "user", "content": [
+        {"text": "What is in these?"},
+        {"image": {"format": "png", "source": {"bytes": "iVBORw0KGgo="}}},
+        {"image": {"format": "jpeg", "source": {"bytes": "/9j/4A=="}}},
+        {"cachePoint": {"type": "default"}}
+      ]}
+    ]
+  }
+}
