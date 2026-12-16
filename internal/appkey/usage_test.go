@@ -405,6 +405,13 @@ var usageShapes = []struct {
 		usage:      `{"queue_time":0.037,"prompt_tokens":18,"prompt_time":0.000680,"completion_tokens":556,"completion_time":0.463,"total_tokens":574,"total_time":0.464}`,
 		wantPrompt: 18, wantOutput: 556,
 	},
+	{
+		// No prompt count: the total may include the prompt, so rule 3 is
+		// not applied.
+		name:       "total without prompt_tokens",
+		usage:      `{"completion_tokens":7,"total_tokens":20}`,
+		wantPrompt: 0, wantOutput: 7,
+	},
 }
 
 func TestExtractUsage_OutputTokens(t *testing.T) {
@@ -474,13 +481,14 @@ func TestOpenAIStreamUsageSink_TwoUsageChunksLastWins(t *testing.T) {
 }
 
 func TestOpenAIStreamUsageSink_FormulaPerChunk(t *testing.T) {
-	// The second chunk has no prompt_tokens. Its total must not be combined
-	// with the first chunk's prompt (that would give 20 - 10 = 10).
+	// The second chunk has no prompt_tokens. Its total is not combined with
+	// the first chunk's prompt, and with no prompt of its own it keeps
+	// completion_tokens (20 would count a cumulative prompt twice).
 	sink := &OpenAIStreamUsageSink{}
 	sink.FeedChunk([]byte(`data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`))
 	sink.FeedChunk([]byte(`data: {"choices":[],"usage":{"completion_tokens":7,"total_tokens":20}}`))
-	if pt, out := sink.Totals(); pt != 10 || out != 20 {
-		t.Errorf("Totals = (%d, %d), want (10, 20)", pt, out)
+	if pt, out := sink.Totals(); pt != 10 || out != 7 {
+		t.Errorf("Totals = (%d, %d), want (10, 7)", pt, out)
 	}
 }
 

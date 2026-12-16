@@ -51,7 +51,9 @@ func (u *openaiUsage) output() int64 {
 //  2. reasoning > 0 and prompt + completion + reasoning <= total:
 //     completion + reasoning. The total may also hold tool-use prompt
 //     tokens, which are input and stay out.
-//  3. Otherwise total - prompt: the total holds tokens no field names.
+//  3. Otherwise, if prompt > 0, total - prompt: the total holds tokens no
+//     field names. With no prompt count the total may include the prompt,
+//     so completion is kept.
 func outputTokens(prompt, completion, reasoning, total int64) int64 {
 	if total <= prompt+completion {
 		return completion
@@ -59,7 +61,10 @@ func outputTokens(prompt, completion, reasoning, total int64) int64 {
 	if reasoning > 0 && prompt+completion+reasoning <= total {
 		return completion + reasoning
 	}
-	return total - prompt
+	if prompt > 0 {
+		return total - prompt
+	}
+	return completion
 }
 
 // usagePayload is a minimal struct for extracting token counts from a
