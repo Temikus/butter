@@ -1,7 +1,9 @@
 package config
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"regexp"
 	"strings"
@@ -333,12 +335,38 @@ func Load(path string) (*Config, error) {
 	}
 
 	cfg := &Config{}
-	if err := yaml.Unmarshal([]byte(expanded), cfg); err != nil {
+	if err := decodeStrict(expanded, cfg); err != nil {
 		return nil, fmt.Errorf("parsing config: %w", err)
 	}
 
 	applyDefaults(cfg)
 	return cfg, nil
+}
+
+// decodeStrict decodes one YAML document into cfg and fails on a key no
+// struct field names. Map-typed fields (plugins, safety_settings) still take
+// any key. An empty file is a zero config. A second document with content
+// fails, since only the first is read.
+func decodeStrict(data string, cfg *Config) error {
+	dec := yaml.NewDecoder(strings.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(cfg); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return err
+	}
+	var extra yaml.Node
+	if err := dec.Decode(&extra); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return err
+	}
+	if len(extra.Content) > 0 && extra.Content[0].Tag != "!!null" {
+		return fmt.Errorf("line %d: more than one YAML document; put the whole config in one", extra.Content[0].Line)
+	}
+	return nil
 }
 
 // expandEnv substitutes ${VAR} references with their environment values and
