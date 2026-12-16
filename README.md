@@ -84,7 +84,7 @@ export ANTHROPIC_API_KEY="sk-ant-..."
 export OPENROUTER_API_KEY="sk-or-v1-..."
 ```
 
-The config file supports `${ENV_VAR}` substitution, so the default `config.example.yaml` works out of the box once the environment variables are set. A reference to an unset variable fails the load with an error naming every missing variable. References on fully commented-out lines are ignored; a reference in a trailing comment on a live line is not. An unknown or misspelled key fails the load with an error naming the key and its line, and so does a second YAML document with content; maps such as `plugins` and `safety_settings` take any key.
+The config file supports `${ENV_VAR}` substitution, so the default `config.example.yaml` works out of the box once the environment variables are set. A reference to an unset variable fails the load with an error naming every missing variable. References on fully commented-out lines are ignored; a reference in a trailing comment on a live line is not. An unknown or misspelled key fails the load with an error naming the key and its line, and so does a later YAML document with content; maps such as `plugins` and `safety_settings` take any key.
 
 <details>
 <summary>Example config.yaml</summary>
