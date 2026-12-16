@@ -240,7 +240,7 @@ console.log(completion.choices[0].message.content);
 
 ## App-key usage
 
-On `/v1/chat/completions`, streaming or not (except Gemini direct streams, which record no tokens), an app key's recorded output tokens are `completion_tokens`, plus reasoning tokens when the provider reports them outside it. With `p` = `prompt_tokens`, `c` = `completion_tokens`, `r` = `completion_tokens_details.reasoning_tokens` (0 when absent) and `t` = `total_tokens` from the upstream usage:
+On `/v1/chat/completions`, streaming or not (except Gemini direct and Anthropic direct streams, which record no tokens), an app key's recorded output tokens are `completion_tokens`, plus reasoning tokens when the provider reports them outside it. With `p` = `prompt_tokens`, `c` = `completion_tokens`, `r` = `completion_tokens_details.reasoning_tokens` (0 when absent) and `t` = `total_tokens` from the upstream usage:
 
 1. If `t` is absent or at most `p + c`, output is `c`. OpenAI, Azure OpenAI, OpenRouter and Together count reasoning inside `completion_tokens`, and Bedrock and Anthropic through Butter set `t` to `p + c`, so they land here.
 2. Else, if `r > 0` and `p + c + r` is at most `t`, output is `c + r`. Vertex Gemini reports reasoning this way.
@@ -254,6 +254,7 @@ Known limits:
 - Under rule 2, tool-use prompt tokens are recorded nowhere.
 - Perplexity reports reasoning and citation tokens outside the total. Butter does not record them.
 - Gemini direct streams record no tokens ([#195](https://github.com/Temikus/butter/issues/195)).
+- Anthropic direct streams record no tokens ([#193](https://github.com/Temikus/butter/issues/193)).
 
 ## AWS Bedrock
 
