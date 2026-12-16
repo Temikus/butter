@@ -1,6 +1,7 @@
 package config
 
 import (
+	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -770,5 +771,258 @@ providers:
 	}
 	if m := b.Models["nova"]; m.ForcedToolChoice != "" || m.RequestInjectionPoints {
 		t.Errorf("nova = %+v", m)
+	}
+}
+
+func TestLoadRejectsUnknownKeys(t *testing.T) {
+	tests := []struct {
+		name, yaml, key, line string
+	}{
+		{"top level", "sever:\n  address: \":9090\"\n", "sever", "line 1"},
+		{"server", "server:\n  adress: \":9090\"\n", "adress", "line 2"},
+		{"provider entry", `
+providers:
+  vertex:
+    project: p
+    safety_settings_mod: enforce
+`, "safety_settings_mod", "line 5"},
+		{"provider key", `
+providers:
+  openai:
+    keys:
+      - key: sk-test
+        wieght: 2
+`, "wieght", "line 6"},
+		{"vertex models alias", `
+providers:
+  vertex:
+    models:
+      flash:
+        id: gemini-3.5-flash
+        regoin: us
+`, "regoin", "line 7"},
+		{"routing", `
+routing:
+  default_providr: openai
+`, "default_providr", "line 3"},
+		{"routing model route", `
+routing:
+  models:
+    gpt-4o:
+      providers: [openai]
+      stratgy: priority
+`, "stratgy", "line 6"},
+		{"failover backoff", `
+routing:
+  failover:
+    backoff:
+      inital: 1s
+`, "inital", "line 5"},
+		{"cache redis", `
+cache:
+  redis:
+    adress: localhost:6379
+`, "adress", "line 4"},
+		{"app key entry", `
+app_keys:
+  keys:
+    - key: btr_x
+      allowed_model: [gpt-4o]
+`, "allowed_model", "line 5"},
+		{"wasm plugin", `
+wasm_plugins:
+  - name: guard
+    path: guard.wasm
+    max_page: 10
+`, "max_page", "line 5"},
+		{"cache injection point", `
+providers:
+  bedrock:
+    models:
+      sonnet:
+        id: us.anthropic.claude-sonnet-5-5
+        cache_control_injection_points:
+          - location: message
+            control: {type: ephemeral, tll: 1h}
+`, "tll", "line 9"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Load(writeTestConfig(t, tt.yaml))
+			if err == nil {
+				t.Fatal("Load accepted an unknown key")
+			}
+			for _, want := range []string{tt.key, tt.line} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not name %q", err, want)
+				}
+			}
+		})
+	}
+}
+
+func TestLoadEmptyFileUsesDefaults(t *testing.T) {
+	for _, content := range []string{"", "\n\n", "# all commented out\n# server:\n", "---\n"} {
+		cfg, err := Load(writeTestConfig(t, content))
+		if err != nil {
+			t.Fatalf("Load(%q): %v", content, err)
+		}
+		if cfg.Server.Address != ":8080" || cfg.AppKeys.Header != "X-Butter-App-Key" {
+			t.Errorf("Load(%q): defaults not applied: %+v", content, cfg.Server)
+		}
+	}
+}
+
+func TestLoadSecondDocument(t *testing.T) {
+	// Empty trailing documents are harmless; a later one with content would
+	// be silently ignored, so it fails.
+	for _, content := range []string{"server:\n  address: \":9090\"\n---\n", "server:\n  address: \":9090\"\n---\n# note\n", "server:\n  address: \":9090\"\n---\n---\n~\n"} {
+		cfg, err := Load(writeTestConfig(t, content))
+		if err != nil {
+			t.Fatalf("Load(%q): %v", content, err)
+		}
+		if cfg.Server.Address != ":9090" {
+			t.Errorf("Load(%q): address = %q", content, cfg.Server.Address)
+		}
+	}
+
+	_, err := Load(writeTestConfig(t, "server:\n  address: \":9090\"\n---\nserver:\n  address: \":9091\"\n"))
+	if err == nil || !strings.Contains(err.Error(), "more than one YAML document") || !strings.Contains(err.Error(), "line 4") {
+		t.Fatalf("second document: error = %v, want it to name the extra document and line 4", err)
+	}
+
+	_, err = Load(writeTestConfig(t, "server:\n  address: \":9090\"\n---\n---\nserver:\n  address: \":1\"\n"))
+	if err == nil || !strings.Contains(err.Error(), "more than one YAML document") || !strings.Contains(err.Error(), "line 5") {
+		t.Fatalf("third document after an empty one: error = %v, want it to name the extra document and line 5", err)
+	}
+
+	_, err = Load(writeTestConfig(t, "server:\n  address: \":9090\"\n---\n{{invalid\n"))
+	if err == nil {
+		t.Fatal("second document with invalid YAML: Load accepted it")
+	}
+}
+
+func TestLoadFreeFormMapsKeepArbitraryKeys(t *testing.T) {
+	path := writeTestConfig(t, `
+plugins:
+  ratelimit:
+    requests_per_minute: 60
+    anything_goes: {nested: true}
+  custom:
+    whatever: x
+providers:
+  vertex:
+    safety_settings:
+      - {category: HARM_CATEGORY_HARASSMENT, threshold: BLOCK_NONE, future_field: 1}
+    models:
+      flash:
+        id: gemini-3.5-flash
+        safety_settings:
+          - {category: HARM_CATEGORY_HATE_SPEECH, method: PROBABILITY}
+  bedrock:
+    model_map: {claude-x: us.anthropic.claude-x}
+    thinking_budgets: {low: 1000}
+    models:
+      sonnet:
+        id: us.anthropic.claude-sonnet-5-5
+        cache_control_injection_points:
+          - {location: message, index: last}
+wasm_plugins:
+  - name: guard
+    path: guard.wasm
+    config: {mode: block, extra: y}
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Plugins["ratelimit"]["anything_goes"] == nil || cfg.Plugins["custom"]["whatever"] != "x" {
+		t.Errorf("plugins = %v", cfg.Plugins)
+	}
+	if v := cfg.Providers["vertex"]; v.SafetySettings[0]["future_field"] != 1 || v.Models["flash"].SafetySettings[0]["method"] != "PROBABILITY" {
+		t.Errorf("safety_settings = %v / %v", v.SafetySettings, v.Models["flash"].SafetySettings)
+	}
+	if p := cfg.Providers["bedrock"].Models["sonnet"].CacheControlInjectionPoints; len(p) != 1 || p[0].Index != "last" {
+		t.Errorf("cache_control_injection_points = %+v", p)
+	}
+	if cfg.WASMPlugins[0].Config["extra"] != "y" {
+		t.Errorf("wasm config = %v", cfg.WASMPlugins[0].Config)
+	}
+}
+
+// logLines sends each log line written to it on a buffered channel.
+type logLines chan string
+
+func (l logLines) Write(p []byte) (int, error) {
+	select {
+	case l <- string(p):
+	default:
+	}
+	return len(p), nil
+}
+
+func TestWatcherKeepsConfigOnUnknownKey(t *testing.T) {
+	path := writeTempConfig(t, minimalConfig)
+
+	lines := make(logLines, 64)
+	changed := make(chan *Config, 1)
+	w := NewWatcher(path, 10*time.Millisecond, slog.New(slog.NewTextHandler(lines, nil)), func(cfg *Config) {
+		changed <- cfg
+	})
+	w.Start()
+	defer w.Stop()
+
+	atomicWriteFile(t, path, strings.Replace(minimalConfigAlt, "address:", "adress:", 1))
+	future := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(path, future, future); err != nil {
+		t.Fatalf("chtimes: %v", err)
+	}
+
+	deadline := time.After(2 * time.Second)
+	for logged := false; !logged; {
+		select {
+		case line := <-lines:
+			logged = strings.Contains(line, "reload failed") && strings.Contains(line, "adress")
+		case cfg := <-changed:
+			t.Fatalf("config swapped despite unknown key: address %s", cfg.Server.Address)
+		case <-deadline:
+			t.Fatal("timeout: reload failure for unknown key was not logged")
+		}
+	}
+
+	// The fixed file reloads, so the failed load left the watcher retrying.
+	atomicWriteFile(t, path, minimalConfigAlt)
+	future = future.Add(2 * time.Second)
+	if err := os.Chtimes(path, future, future); err != nil {
+		t.Fatalf("chtimes: %v", err)
+	}
+	select {
+	case cfg := <-changed:
+		if cfg.Server.Address != ":8081" {
+			t.Errorf("reloaded address = %s, want :8081", cfg.Server.Address)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("timeout: fixed config was not reloaded")
+	}
+}
+
+// TestLoadConfigExample keeps the shipped example loadable under strict
+// decoding, with every live ${VAR} set.
+func TestLoadConfigExample(t *testing.T) {
+	path := filepath.Join("..", "..", "config.example.yaml")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read example: %v", err)
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "#") {
+			continue
+		}
+		for _, m := range envVarRegex.FindAllStringSubmatch(line, -1) {
+			t.Setenv(m[1], "test-value")
+		}
+	}
+	if _, err := Load(path); err != nil {
+		t.Fatalf("Load(config.example.yaml): %v", err)
 	}
 }
