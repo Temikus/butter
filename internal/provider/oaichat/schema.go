@@ -48,8 +48,10 @@ func CheckToolSchema(schema []byte) error {
 
 // StrictSchema returns the schema compacted, with "additionalProperties":
 // false added to each object node that lacks the key: the upstream rejects
-// a schema without it. It edits the bytes so key order, which models tend
-// to follow, is kept.
+// a schema without it. It reaches the root and nodes under properties,
+// $defs, definitions, items, anyOf, allOf and oneOf; a node under any other
+// keyword is left as sent. It edits the bytes so key order, which models
+// tend to follow, is kept.
 func StrictSchema(raw []byte) ([]byte, error) {
 	var compact bytes.Buffer
 	if err := json.Compact(&compact, raw); err != nil {

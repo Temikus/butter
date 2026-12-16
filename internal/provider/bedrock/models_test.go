@@ -351,8 +351,8 @@ func TestThinkingBudgets(t *testing.T) {
 			t.Errorf("%s: budgets = %v, want %v", name, got, want)
 		}
 	}
-	if oaichat.DefaultThinkingBudgets != (oaichat.ThinkingBudgets{1024, 1024, 2048, 4096, 8192, 16384}) {
-		t.Errorf("defaults changed: %v", oaichat.DefaultThinkingBudgets)
+	if defaults, _ := oaichat.BuildThinkingBudgets(nil); *defaults != (oaichat.ThinkingBudgets{1024, 1024, 2048, 4096, 8192, 16384}) {
+		t.Errorf("defaults changed: %v", *defaults)
 	}
 	for cfg, want := range map[string]map[string]int{
 		`thinking_budgets: "huge" is not one of`:                                   {"huge": 4096},

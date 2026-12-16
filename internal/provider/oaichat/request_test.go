@@ -4,14 +4,18 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/temikus/butter/internal/provider"
 )
 
+// providerPrefix matches a leading "<word>: ", as a provider adds.
+var providerPrefix = regexp.MustCompile(`^\w+: `)
+
 // assertBadRequest checks for a 400 whose message contains want and has
-// no provider prefix.
+// no provider prefix: a leading "<word>: " must be part of want.
 func assertBadRequest(t *testing.T, err error, want string) {
 	t.Helper()
 	var pe *provider.ProviderError
@@ -21,7 +25,7 @@ func assertBadRequest(t *testing.T, err error, want string) {
 	if !strings.Contains(pe.Message, want) {
 		t.Errorf("message %q does not contain %q", pe.Message, want)
 	}
-	if strings.HasPrefix(pe.Message, "bedrock:") {
+	if p := providerPrefix.FindString(pe.Message); p != "" && !strings.HasPrefix(want, p) {
 		t.Errorf("message %q carries a provider prefix", pe.Message)
 	}
 }

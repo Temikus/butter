@@ -83,7 +83,8 @@ func unsupported(param string) error {
 }
 
 // MaxTokensLimit returns max_completion_tokens, else max_tokens. ok is false
-// when the client sent neither. A value outside int32 is a 400.
+// when the client sent neither. A negative value or one above MaxInt32 is a
+// 400, with ok false.
 func (r *Request) MaxTokensLimit() (n int32, ok bool, err error) {
 	maxTokens, name := r.MaxCompletionTokens, "max_completion_tokens"
 	if maxTokens == nil {

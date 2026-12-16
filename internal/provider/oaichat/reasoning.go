@@ -40,8 +40,8 @@ var thinkingBudgetLevels = [...]string{"minimal", "low", "medium", "high", "xhig
 // ThinkingBudgets holds budget_tokens per thinkingBudgetLevels entry.
 type ThinkingBudgets [len(thinkingBudgetLevels)]int32
 
-// DefaultThinkingBudgets apply to a level thinking_budgets does not set.
-var DefaultThinkingBudgets = ThinkingBudgets{1024, 1024, 2048, 4096, 8192, 16384}
+// defaultThinkingBudgets apply to a level thinking_budgets does not set.
+var defaultThinkingBudgets = ThinkingBudgets{1024, 1024, 2048, 4096, 8192, 16384}
 
 // MinThinkingBudget is the smallest budget_tokens Claude takes.
 const MinThinkingBudget = 1024
@@ -57,7 +57,7 @@ const MaxThinkingBudget = math.MaxInt32 - BudgetHeadroom
 // Budget returns the budget for effort, or 0 for a level with none.
 func (t *ThinkingBudgets) Budget(effort string) int32 {
 	if t == nil {
-		t = &DefaultThinkingBudgets
+		t = &defaultThinkingBudgets
 	}
 	for i, level := range thinkingBudgetLevels {
 		if level == effort {
@@ -70,7 +70,7 @@ func (t *ThinkingBudgets) Budget(effort string) int32 {
 // BuildThinkingBudgets applies a provider's thinking_budgets over the
 // defaults. The result is the provider's own copy.
 func BuildThinkingBudgets(cfg map[string]int) (*ThinkingBudgets, error) {
-	t := DefaultThinkingBudgets
+	t := defaultThinkingBudgets
 	for _, level := range slices.Sorted(maps.Keys(cfg)) {
 		i := slices.Index(thinkingBudgetLevels[:], level)
 		if i < 0 {
@@ -89,10 +89,13 @@ func BuildThinkingBudgets(cfg map[string]int) (*ThinkingBudgets, error) {
 // needs above the budget. maxTokens is the value to send: the client's,
 // or the budget plus BudgetHeadroom when it sent none. A client value at
 // or below the budget lowers the budget to that value minus 1, or is a 400
-// when that is under MinThinkingBudget. Call it after MaxTokensLimit has
-// passed.
+// when that is under MinThinkingBudget. A client value MaxTokensLimit
+// rejects is its 400.
 func (r *Request) FitThinkingBudget(budget int32) (fitted, maxTokens int32, err error) {
-	maxTokens, sent, _ := r.MaxTokensLimit()
+	maxTokens, sent, err := r.MaxTokensLimit()
+	if err != nil {
+		return 0, 0, err
+	}
 	if !sent {
 		return budget, budget + BudgetHeadroom, nil
 	}

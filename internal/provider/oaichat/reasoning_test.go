@@ -75,9 +75,9 @@ func TestBuildThinkingBudgets(t *testing.T) {
 		t.Errorf("budgets = %v", got)
 	}
 	// A provider writing through its table must not change the defaults.
-	if b, _ := BuildThinkingBudgets(nil); b == &DefaultThinkingBudgets || *b != DefaultThinkingBudgets {
+	if b, _ := BuildThinkingBudgets(nil); b == &defaultThinkingBudgets || *b != defaultThinkingBudgets {
 		t.Errorf("nil config = %p %v, want a copy of the defaults", b, b)
-	} else if b[0] = 1; DefaultThinkingBudgets[0] != 1024 {
+	} else if b[0] = 1; defaultThinkingBudgets[0] != 1024 {
 		t.Error("writing a provider table changed the defaults")
 	}
 	var nilTable *ThinkingBudgets
@@ -108,6 +108,8 @@ func TestFitThinkingBudget(t *testing.T) {
 		{extra: `"max_tokens":1025`, budget: 2048, fitted: 1024, maxTokens: 1025},
 		{extra: `"max_tokens":1024`, budget: 1024, err: "max_tokens 1024 leaves no room for a thinking budget of 1024 or more (the reasoning_effort budget is 1024); raise max_tokens above 1024"},
 		{extra: `"max_tokens":9000,"max_completion_tokens":500`, budget: 4096, err: "max_completion_tokens 500 leaves no room"},
+		{extra: `"max_tokens":-1`, budget: 2048, err: `"max_tokens" is out of range`},
+		{extra: `"max_completion_tokens":2147483648`, budget: 2048, err: `"max_completion_tokens" is out of range`},
 	}
 	for _, tc := range cases {
 		req, err := parse(t, tc.extra)

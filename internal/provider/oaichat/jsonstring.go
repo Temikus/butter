@@ -10,8 +10,9 @@ func AppendJSONString[S string | []byte](dst []byte, s S) []byte {
 }
 
 // AppendJSONStringBody appends s escaped as encoding/json does with HTML
-// escaping off: invalid UTF-8 becomes U+FFFD, and U+2028 and U+2029 are
-// escaped because JavaScript treats them as line ends.
+// escaping off, except that each invalid UTF-8 byte becomes a raw U+FFFD
+// (encoding/json v1 writes \ufffd). U+2028 and U+2029 are escaped because
+// JavaScript treats them as line ends.
 func AppendJSONStringBody[S string | []byte](dst []byte, s S) []byte {
 	start := 0
 	for i := 0; i < len(s); {
