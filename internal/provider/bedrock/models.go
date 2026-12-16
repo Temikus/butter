@@ -3,7 +3,6 @@ package bedrock
 import (
 	"errors"
 	"fmt"
-	"math"
 	"net/http"
 	"slices"
 	"strings"
@@ -12,6 +11,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime"
 
 	"github.com/temikus/butter/internal/provider"
+	"github.com/temikus/butter/internal/provider/oaichat"
 )
 
 // Config configures the Bedrock provider. It mirrors the provider's YAML
@@ -66,22 +66,14 @@ type ModelConfig struct {
 }
 
 // InjectionPoint is a cache marker butter adds to each chat request.
-type InjectionPoint struct {
-	Location string // "message" or "tool_config"
-	Role     string // message points: every message with this role
-	Index    *int   // message points: this position; wins over Role
-	Control  *CacheControl
-}
+type InjectionPoint = oaichat.InjectionPoint
 
 // CacheControl is a cache marker; nil means {type: ephemeral}.
-type CacheControl struct {
-	Type string // "ephemeral"
-	TTL  string // "", "5m" or "1h"
-}
+type CacheControl = oaichat.CacheControl
 
 // outputToolName is the forced tool that carries structured output when
-// the alias's path is outputTool. A client tool may not use the name.
-const outputToolName = "butter_structured_output"
+// the alias's path is outputTool.
+const outputToolName = oaichat.OutputToolName
 
 // family is what ID says about the request format a model takes.
 type family uint8
@@ -122,33 +114,21 @@ func (f family) defaultOutput(id string) outputPath {
 	switch {
 	case f == familyNova:
 		return outputTool
-	case f == familyClaude && !claudeAtLeast(id, 4, 5):
+	case f == familyClaude && !oaichat.ClaudeAtLeast(id, 4, 5):
 		return outputTool
 	}
 	return outputNative
 }
 
 // cacheSite is where a cache marker sits, or cacheTTL for its ttl.
-type cacheSite uint8
+type cacheSite = oaichat.CacheSite
 
 const (
-	cacheSystem cacheSite = iota
-	cacheMessages
-	cacheTools
-	cacheTTL
+	cacheSystem   = oaichat.CacheSystem
+	cacheMessages = oaichat.CacheMessages
+	cacheTools    = oaichat.CacheTools
+	cacheTTL      = oaichat.CacheTTL
 )
-
-func (s cacheSite) String() string {
-	switch s {
-	case cacheSystem:
-		return "system"
-	case cacheMessages:
-		return "messages"
-	case cacheTools:
-		return "tools"
-	}
-	return "ttl"
-}
 
 // canCache reports whether the family takes a cache marker at s. Source:
 // the AWS prompt caching page, "Supported models, Regions, and explicit
@@ -161,6 +141,17 @@ func (f family) canCache(s cacheSite) bool {
 		return s == cacheSystem || s == cacheMessages
 	}
 	return false
+}
+
+// cacheSites is canCache as a set, for oaichat.
+func (f family) cacheSites() oaichat.CacheSites {
+	var sites oaichat.CacheSites
+	for _, s := range [...]cacheSite{cacheSystem, cacheMessages, cacheTools, cacheTTL} {
+		if f.canCache(s) {
+			sites |= oaichat.CacheSitesOf(s)
+		}
+	}
+	return sites
 }
 
 // cacheMode is what to do with a cache marker the family cannot take.
@@ -188,97 +179,6 @@ const (
 	outputNative outputPath = iota // outputConfig.textFormat
 	outputTool                     // forced tool named outputToolName
 )
-
-// pointLocation is where an injection point puts its marker.
-type pointLocation uint8
-
-const (
-	pointMessageIndex pointLocation = iota // the message at index
-	pointMessageRole                       // every message with role
-	pointToolConfig                        // the last tool
-)
-
-// injectionPoint is a checked InjectionPoint: the family can take it, and
-// its ttl when set, so the request path does no capability check.
-type injectionPoint struct {
-	location pointLocation
-	index    int    // pointMessageIndex; negative counts from the end
-	role     string // pointMessageRole
-	ttl      string // "", "5m" or "1h"
-}
-
-var pointRoles = []string{"system", "developer", "user", "assistant", "tool"}
-
-// checkPoint validates ip and returns where it sits.
-func checkPoint(ip InjectionPoint) (injectionPoint, cacheSite, error) {
-	var pt injectionPoint
-	if c := ip.Control; c != nil {
-		if c.Type != "ephemeral" {
-			return pt, 0, fmt.Errorf(`control.type %q is not "ephemeral"`, c.Type)
-		}
-		if c.TTL != "" && c.TTL != "5m" && c.TTL != "1h" {
-			return pt, 0, fmt.Errorf(`control.ttl %q is not one of "5m", "1h"`, c.TTL)
-		}
-		pt.ttl = c.TTL
-	}
-	switch ip.Location {
-	case "tool_config":
-		pt.location = pointToolConfig
-		return pt, cacheTools, nil
-	case "message":
-	default:
-		return pt, 0, fmt.Errorf(`location %q is not one of "message", "tool_config"`, ip.Location)
-	}
-	if ip.Role != "" && !slices.Contains(pointRoles, ip.Role) {
-		return pt, 0, fmt.Errorf(`role %q is not one of "system", "developer", "user", "assistant", "tool"`, ip.Role)
-	}
-	switch {
-	case ip.Index != nil:
-		// An index may land on a system message too; every family in the
-		// table caches system and messages alike.
-		pt.location, pt.index = pointMessageIndex, *ip.Index
-		return pt, cacheMessages, nil
-	case ip.Role == "":
-		return pt, 0, errors.New("a message point needs role or index")
-	case ip.Role == "system" || ip.Role == "developer":
-		pt.location, pt.role = pointMessageRole, ip.Role
-		return pt, cacheSystem, nil
-	}
-	pt.location, pt.role = pointMessageRole, ip.Role
-	return pt, cacheMessages, nil
-}
-
-// buildPoints checks the alias's points against its family. In soft mode a
-// point (or ttl) the family cannot take is left out, with a warning.
-func buildPoints(f family, mode cacheMode, points []InjectionPoint, warn func(string)) (*[]injectionPoint, error) {
-	var out []injectionPoint
-	for i, ip := range points {
-		pt, site, err := checkPoint(ip)
-		if err != nil {
-			return nil, fmt.Errorf("cache_control_injection_points[%d]: %w", i, err)
-		}
-		name := fmt.Sprintf("cache_control_injection_points[%d] (%s)", i, ip.Location)
-		if !f.canCache(site) {
-			if mode == cacheStrict {
-				return nil, fmt.Errorf("%s: the %v family cannot cache %v, and cache_control_mode is strict", name, f, site)
-			}
-			warn(fmt.Sprintf("%s: the %v family cannot cache %v; point dropped", name, f, site))
-			continue
-		}
-		if pt.ttl != "" && !f.canCache(cacheTTL) {
-			if mode == cacheStrict {
-				return nil, fmt.Errorf("%s: the %v family cannot take a cache ttl, and cache_control_mode is strict", name, f)
-			}
-			warn(fmt.Sprintf("%s: the %v family cannot take a cache ttl; ttl dropped", name, f))
-			pt.ttl = ""
-		}
-		out = append(out, pt)
-	}
-	if len(out) == 0 {
-		return nil, nil
-	}
-	return &out, nil
-}
 
 // detectFamily reads a foundation model ID ("amazon.nova-2-lite-v1:0"), a
 // system inference profile ID ("us.anthropic.claude-sonnet-5-5") or a
@@ -331,94 +231,8 @@ func isVendor(s string) bool {
 // takes a thinking budget. An ID it cannot read counts as older. The
 // caller checks the family.
 func adaptiveClaude(id string) bool {
-	return claudeAtLeast(id, 4, 6)
+	return oaichat.ClaudeAtLeast(id, 4, 6)
 }
-
-// claudeAtLeast reports whether a Claude-family id names Claude major.minor
-// or later. An ID it cannot read counts as older.
-func claudeAtLeast(id string, major, minor int) bool {
-	_, name, _ := strings.Cut(id, "anthropic.claude-")
-	tokens := strings.Split(name, "-")
-	if len(tokens) < 2 || tokens[0] == "" || isDigit(tokens[0][0]) {
-		return false // claude-3-7-sonnet-... or claude-instant-v1
-	}
-	got, ok := versionNumber(tokens[1])
-	if !ok {
-		return false
-	}
-	gotMinor := 0
-	if len(tokens) > 2 {
-		gotMinor, _ = versionNumber(tokens[2])
-	}
-	return got > major || got == major && gotMinor >= minor
-}
-
-// thinkingBudgetLevels are the reasoning_effort values that map to a
-// thinking budget on Claude older than 4.6, in thinkingBudgets order.
-var thinkingBudgetLevels = [...]string{"minimal", "low", "medium", "high", "xhigh", "max"}
-
-// thinkingBudgets holds budget_tokens per thinkingBudgetLevels entry.
-type thinkingBudgets [len(thinkingBudgetLevels)]int32
-
-// defaultThinkingBudgets apply to a level thinking_budgets does not set.
-var defaultThinkingBudgets = thinkingBudgets{1024, 1024, 2048, 4096, 8192, 16384}
-
-// minThinkingBudget is the smallest budget_tokens Claude takes.
-const minThinkingBudget = 1024
-
-// maxThinkingBudget is the largest configured budget: thinkingBudget adds
-// budgetHeadroom to it for maxTokens, an int32.
-const maxThinkingBudget = math.MaxInt32 - budgetHeadroom
-
-// budget returns the budget for effort, or 0 for a level with none.
-func (t *thinkingBudgets) budget(effort string) int32 {
-	if t == nil {
-		t = &defaultThinkingBudgets
-	}
-	for i, level := range thinkingBudgetLevels {
-		if level == effort {
-			return t[i]
-		}
-	}
-	return 0
-}
-
-// buildThinkingBudgets applies the provider's thinking_budgets over the
-// defaults.
-func buildThinkingBudgets(cfg map[string]int) (*thinkingBudgets, error) {
-	if cfg == nil {
-		return &defaultThinkingBudgets, nil
-	}
-	t := defaultThinkingBudgets
-	for _, level := range sortedKeys(cfg) {
-		i := slices.Index(thinkingBudgetLevels[:], level)
-		if i < 0 {
-			return nil, fmt.Errorf(`thinking_budgets: %q is not one of "minimal", "low", "medium", "high", "xhigh", "max"`, level)
-		}
-		v := cfg[level]
-		if v < minThinkingBudget || v > maxThinkingBudget {
-			return nil, fmt.Errorf("thinking_budgets: %s is %d; it must be between %d and %d", level, v, minThinkingBudget, maxThinkingBudget)
-		}
-		t[i] = int32(v)
-	}
-	return &t, nil
-}
-
-// versionNumber reads a one- or two-digit version token, with an optional
-// ":N" suffix ("5:0"). Dates and suffixes such as "v1:0" are not versions.
-func versionNumber(s string) (int, bool) {
-	s, _, _ = strings.Cut(s, ":")
-	if len(s) == 0 || len(s) > 2 || !isDigit(s[0]) || !isDigit(s[len(s)-1]) {
-		return 0, false
-	}
-	n := int(s[0] - '0')
-	if len(s) == 2 {
-		n = n*10 + int(s[1]-'0')
-	}
-	return n, true
-}
-
-func isDigit(c byte) bool { return c >= '0' && c <= '9' }
 
 // model is a resolved alias. Listed models are built once in NewFromConfig
 // and shared; do not modify one.
@@ -433,9 +247,9 @@ type model struct {
 	dropParams *[]string
 	// points is nil when the alias has none (always for unlisted names).
 	// A pointer, not a slice, keeps the struct small.
-	points *[]injectionPoint
+	points *[]oaichat.CheckedPoint
 	// budgets is the provider's table, shared by all its aliases.
-	budgets   *thinkingBudgets
+	budgets   *oaichat.ThinkingBudgets
 	family    family
 	cacheMode cacheMode
 	output    outputPath
@@ -445,6 +259,11 @@ type model struct {
 	forcedAuto bool
 	// requestPoints accepts cache_control_injection_points in the body.
 	requestPoints bool
+}
+
+// cacheRules is what the alias's model can cache, for oaichat.
+func (m *model) cacheRules() oaichat.CacheRules {
+	return oaichat.CacheRules{Family: m.family.String(), Sites: m.family.cacheSites(), Strict: m.cacheMode == cacheStrict}
 }
 
 // drops reports whether the alias lists param in drop_params.
@@ -487,7 +306,7 @@ func (p *Provider) buildModels(cfg Config) error {
 	if err != nil {
 		return err
 	}
-	budgets, err := buildThinkingBudgets(cfg.ThinkingBudgets)
+	budgets, err := oaichat.BuildThinkingBudgets(cfg.ThinkingBudgets)
 	if err != nil {
 		return err
 	}
@@ -582,7 +401,7 @@ func (m *model) setCacheAndOutput(mc ModelConfig, warn func(string)) error {
 	if err := m.setForcedAndRequestPoints(mc); err != nil {
 		return err
 	}
-	points, err := buildPoints(m.family, m.cacheMode, mc.CacheControlInjectionPoints, warn)
+	points, err := oaichat.BuildPoints(m.cacheRules(), mc.CacheControlInjectionPoints, warn)
 	if err != nil {
 		return err
 	}
