@@ -874,9 +874,9 @@ func TestLoadEmptyFileUsesDefaults(t *testing.T) {
 }
 
 func TestLoadSecondDocument(t *testing.T) {
-	// An empty trailing document is harmless; one with content would be
-	// silently ignored, so it fails.
-	for _, content := range []string{"server:\n  address: \":9090\"\n---\n", "server:\n  address: \":9090\"\n---\n# note\n"} {
+	// Empty trailing documents are harmless; a later one with content would
+	// be silently ignored, so it fails.
+	for _, content := range []string{"server:\n  address: \":9090\"\n---\n", "server:\n  address: \":9090\"\n---\n# note\n", "server:\n  address: \":9090\"\n---\n---\n~\n"} {
 		cfg, err := Load(writeTestConfig(t, content))
 		if err != nil {
 			t.Fatalf("Load(%q): %v", content, err)
@@ -889,6 +889,11 @@ func TestLoadSecondDocument(t *testing.T) {
 	_, err := Load(writeTestConfig(t, "server:\n  address: \":9090\"\n---\nserver:\n  address: \":9091\"\n"))
 	if err == nil || !strings.Contains(err.Error(), "more than one YAML document") || !strings.Contains(err.Error(), "line 4") {
 		t.Fatalf("second document: error = %v, want it to name the extra document and line 4", err)
+	}
+
+	_, err = Load(writeTestConfig(t, "server:\n  address: \":9090\"\n---\n---\nserver:\n  address: \":1\"\n"))
+	if err == nil || !strings.Contains(err.Error(), "more than one YAML document") || !strings.Contains(err.Error(), "line 5") {
+		t.Fatalf("third document after an empty one: error = %v, want it to name the extra document and line 5", err)
 	}
 
 	_, err = Load(writeTestConfig(t, "server:\n  address: \":9090\"\n---\n{{invalid\n"))

@@ -345,7 +345,7 @@ func Load(path string) (*Config, error) {
 
 // decodeStrict decodes one YAML document into cfg and fails on a key no
 // struct field names. Map-typed fields (plugins, safety_settings) still take
-// any key. An empty file is a zero config. A second document with content
+// any key. An empty file is a zero config. Any later document with content
 // fails, since only the first is read.
 func decodeStrict(data string, cfg *Config) error {
 	dec := yaml.NewDecoder(strings.NewReader(data))
@@ -356,17 +356,18 @@ func decodeStrict(data string, cfg *Config) error {
 		}
 		return err
 	}
-	var extra yaml.Node
-	if err := dec.Decode(&extra); err != nil {
-		if errors.Is(err, io.EOF) {
-			return nil
+	for {
+		var extra yaml.Node
+		if err := dec.Decode(&extra); err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
 		}
-		return err
+		if len(extra.Content) > 0 && extra.Content[0].Tag != "!!null" {
+			return fmt.Errorf("line %d: more than one YAML document; put the whole config in one", extra.Content[0].Line)
+		}
 	}
-	if len(extra.Content) > 0 && extra.Content[0].Tag != "!!null" {
-		return fmt.Errorf("line %d: more than one YAML document; put the whole config in one", extra.Content[0].Line)
-	}
-	return nil
 }
 
 // expandEnv substitutes ${VAR} references with their environment values and
