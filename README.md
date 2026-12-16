@@ -240,7 +240,7 @@ console.log(completion.choices[0].message.content);
 
 ## App-key usage
 
-On `/v1/chat/completions`, streaming or not, an app key's recorded output tokens are `completion_tokens`, plus reasoning tokens when the provider reports them outside it. With `p` = `prompt_tokens`, `c` = `completion_tokens`, `r` = `completion_tokens_details.reasoning_tokens` (0 when absent) and `t` = `total_tokens` from the upstream usage:
+On `/v1/chat/completions`, streaming or not (except Gemini direct streams, which record no tokens), an app key's recorded output tokens are `completion_tokens`, plus reasoning tokens when the provider reports them outside it. With `p` = `prompt_tokens`, `c` = `completion_tokens`, `r` = `completion_tokens_details.reasoning_tokens` (0 when absent) and `t` = `total_tokens` from the upstream usage:
 
 1. If `t` is absent or at most `p + c`, output is `c`. OpenAI, Azure OpenAI, OpenRouter and Together count reasoning inside `completion_tokens`, and Bedrock and Anthropic through Butter set `t` to `p + c`, so they land here.
 2. Else, if `r > 0` and `p + c + r` is at most `t`, output is `c + r`. Vertex Gemini reports reasoning this way.
@@ -487,7 +487,7 @@ In the response body and the stream's usage chunk:
 - `prompt_tokens_details.cached_tokens` and `cache_read_input_tokens` are the cache read tokens. `cache_creation_input_tokens` is the cache write tokens. Each is present when Bedrock reports it: Claude replies always carry them (0 when unused), Nova replies do not.
 - `total_tokens` is `prompt_tokens + completion_tokens`.
 
-App-key usage records `prompt_tokens` and output tokens (`completion_tokens`, which includes reasoning; see [App-key usage](#app-key-usage)) for chat, streaming chat and embeddings. A streaming client needs no `stream_options` for this: when the request carries an app key, Butter turns the usage chunk on itself.
+App-key usage records `prompt_tokens` and output tokens (`completion_tokens`, which includes reasoning; see [App-key usage](#app-key-usage)) for chat and streaming chat, and `prompt_tokens` for embeddings. A streaming client needs no `stream_options` for this: when the request carries an app key, Butter turns the usage chunk on itself.
 
 ### Bedrock errors, timeouts and retries
 
