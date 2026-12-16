@@ -439,6 +439,16 @@ func geminiSuccess(w http.ResponseWriter, _ *http.Request) {
 	}`)
 }
 
+// geminiThinking replies with a live native body whose usageMetadata has
+// thoughtsTokenCount (18 prompt, 2 candidates, 1801 thoughts, 1821 total).
+func geminiThinking(t *testing.T) http.HandlerFunc {
+	body := vertexFixture(t, "gemini-native-thinking.json")
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(body)
+	}
+}
+
 func geminiStream(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
