@@ -74,8 +74,11 @@ func TestBuildThinkingBudgets(t *testing.T) {
 	if got := [...]int32{b.Budget("minimal"), b.Budget("low"), b.Budget("max"), b.Budget("none")}; got != [...]int32{1024, 2000, 32000, 0} {
 		t.Errorf("budgets = %v", got)
 	}
-	if b, _ := BuildThinkingBudgets(nil); b != &DefaultThinkingBudgets {
-		t.Error("nil config does not share the defaults")
+	// A provider writing through its table must not change the defaults.
+	if b, _ := BuildThinkingBudgets(nil); b == &DefaultThinkingBudgets || *b != DefaultThinkingBudgets {
+		t.Errorf("nil config = %p %v, want a copy of the defaults", b, b)
+	} else if b[0] = 1; DefaultThinkingBudgets[0] != 1024 {
+		t.Error("writing a provider table changed the defaults")
 	}
 	var nilTable *ThinkingBudgets
 	if nilTable.Budget("medium") != 2048 {

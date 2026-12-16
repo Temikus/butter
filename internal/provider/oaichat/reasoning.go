@@ -68,11 +68,8 @@ func (t *ThinkingBudgets) Budget(effort string) int32 {
 }
 
 // BuildThinkingBudgets applies a provider's thinking_budgets over the
-// defaults.
+// defaults. The result is the provider's own copy.
 func BuildThinkingBudgets(cfg map[string]int) (*ThinkingBudgets, error) {
-	if cfg == nil {
-		return &DefaultThinkingBudgets, nil
-	}
 	t := DefaultThinkingBudgets
 	for _, level := range slices.Sorted(maps.Keys(cfg)) {
 		i := slices.Index(thinkingBudgetLevels[:], level)
