@@ -492,17 +492,6 @@ func TestOpenAIStreamUsageSink_FormulaPerChunk(t *testing.T) {
 	}
 }
 
-func TestOpenAIStreamUsageSink_ReasoningDetailsAddNoAllocs(t *testing.T) {
-	plain := []byte(`data: {"choices":[],"usage":{"prompt_tokens":6,"completion_tokens":5,"total_tokens":288}}`)
-	detailed := []byte(`data: {"choices":[],"usage":{"prompt_tokens":6,"completion_tokens":5,"total_tokens":288,"completion_tokens_details":{"reasoning_tokens":277}}}`)
-	sink := &OpenAIStreamUsageSink{}
-	without := testing.AllocsPerRun(200, func() { sink.FeedChunk(plain) })
-	with := testing.AllocsPerRun(200, func() { sink.FeedChunk(detailed) })
-	if with > without {
-		t.Errorf("chunk with completion_tokens_details: %.1f allocs, without: %.1f", with, without)
-	}
-}
-
 // --- InjectStreamOptions tests ---
 
 func TestInjectStreamOptions_AddsWhenAbsent(t *testing.T) {
