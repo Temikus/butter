@@ -377,6 +377,58 @@ func TestInjectStreamOptions_InvalidJSON(t *testing.T) {
 	}
 }
 
+// Benchmark payloads. The Vertex rows use the usage numbers of a live
+// gemini-3.5-flash call with thinking; the body shape follows the fixtures
+// in internal/provider/vertex/testdata.
+const (
+	benchContentChunk     = `data: {"id":"chatcmpl-b","object":"chat.completion.chunk","created":1796772007,"model":"gpt-4o-mini","choices":[{"index":0,"delta":{"content":"Hello, world"},"finish_reason":null}]}`
+	benchUsageNullChunk   = `data: {"id":"chatcmpl-b","object":"chat.completion.chunk","created":1796772007,"model":"gpt-4o-mini","choices":[{"index":0,"delta":{"content":"Hello, world"},"finish_reason":null}],"usage":null}`
+	benchOpenAIUsageChunk = `data: {"id":"chatcmpl-b","object":"chat.completion.chunk","created":1796772007,"model":"gpt-4o-mini","choices":[],"usage":{"prompt_tokens":20,"completion_tokens":1843,"total_tokens":1863,"prompt_tokens_details":{"cached_tokens":0,"audio_tokens":0},"completion_tokens_details":{"reasoning_tokens":448,"audio_tokens":0,"accepted_prediction_tokens":0,"rejected_prediction_tokens":0}}}`
+	benchVertexUsageChunk = `data: {"choices":[{"delta":{"content":"46","role":"assistant"},"finish_reason":"stop","index":0,"logprobs":null}],"created":1796772007,"id":"p5AYa9P3F9nXqMgP9__DmAs","model":"google/gemini-3.5-flash","object":"chat.completion.chunk","system_fingerprint":"","usage":{"completion_tokens":2,"completion_tokens_details":{"reasoning_tokens":1171},"extra_properties":{"google":{"traffic_type":"ON_DEMAND"}},"prompt_tokens":18,"total_tokens":1191}}`
+
+	benchOpenAIBody = `{"id":"chatcmpl-b","object":"chat.completion","created":1796772007,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"Hello, world"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":1843,"total_tokens":1863,"prompt_tokens_details":{"cached_tokens":0,"audio_tokens":0},"completion_tokens_details":{"reasoning_tokens":448,"audio_tokens":0,"accepted_prediction_tokens":0,"rejected_prediction_tokens":0}}}`
+	benchVertexBody = `{"choices":[{"finish_reason":"stop","index":0,"logprobs":null,"message":{"content":"46","role":"assistant"}}],"created":1796772007,"id":"p5AYa9P3F9nXqMgP9__DmAs","model":"google/gemini-3.5-flash","object":"chat.completion","system_fingerprint":"","usage":{"completion_tokens":2,"completion_tokens_details":{"reasoning_tokens":1382},"extra_properties":{"google":{"traffic_type":"ON_DEMAND"}},"prompt_tokens":18,"total_tokens":1402}}`
+)
+
+func BenchmarkOpenAIStreamUsageSink(b *testing.B) {
+	for _, bc := range []struct {
+		name  string
+		chunk string
+	}{
+		{"content_chunk", benchContentChunk},
+		{"content_chunk_usage_null", benchUsageNullChunk},
+		{"openai_usage_chunk", benchOpenAIUsageChunk},
+		{"vertex_thinking_usage_chunk", benchVertexUsageChunk},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			chunk := []byte(bc.chunk)
+			sink := &OpenAIStreamUsageSink{}
+			b.ReportAllocs()
+			for b.Loop() {
+				sink.FeedChunk(chunk)
+			}
+		})
+	}
+}
+
+func BenchmarkExtractUsage(b *testing.B) {
+	for _, bc := range []struct {
+		name string
+		body string
+	}{
+		{"openai", benchOpenAIBody},
+		{"vertex_thinking", benchVertexBody},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			body := []byte(bc.body)
+			b.ReportAllocs()
+			for b.Loop() {
+				_, _ = ExtractUsage(body)
+			}
+		})
+	}
+}
+
 func BenchmarkInjectStreamOptions(b *testing.B) {
 	body := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"Write me a story about a brave knight"}],"stream":true,"temperature":0.7,"max_tokens":1024}`)
 	b.ResetTimer()
