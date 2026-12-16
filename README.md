@@ -244,7 +244,7 @@ On `/v1/chat/completions`, streaming or not, an app key's recorded output tokens
 
 1. If `t` is absent or at most `p + c`, output is `c`. OpenAI, Azure OpenAI, OpenRouter and Together count reasoning inside `completion_tokens`, and Bedrock and Anthropic through Butter set `t` to `p + c`, so they land here.
 2. Else, if `r > 0` and `p + c + r` is at most `t`, output is `c + r`. Vertex Gemini reports reasoning this way.
-3. Else, output is `t - p`. Gemini direct reports thinking tokens only in the total.
+3. Else, if `p > 0`, output is `t - p`. With no `prompt_tokens`, output is `c`, because the total may hold the prompt. Google reports thinking tokens as `thoughtsTokenCount`, but Butter's Gemini direct translation keeps them only in `total_tokens`, so Gemini direct lands here.
 
 The client's response body is unchanged. `/v1/messages` records Anthropic's `output_tokens`, which already includes thinking.
 
