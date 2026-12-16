@@ -238,6 +238,24 @@ const completion = await client.chat.completions.create({
 console.log(completion.choices[0].message.content);
 ```
 
+## App-key usage
+
+On `/v1/chat/completions`, streaming or not (except Gemini direct and Anthropic direct streams, which record no tokens), an app key's recorded output tokens are `completion_tokens`, plus reasoning tokens when the provider reports them outside it. With `p` = `prompt_tokens`, `c` = `completion_tokens`, `r` = `completion_tokens_details.reasoning_tokens` (0 when absent) and `t` = `total_tokens` from the upstream usage:
+
+1. If `t` is absent or at most `p + c`, output is `c`. OpenAI, Azure OpenAI, OpenRouter and Together count reasoning inside `completion_tokens`, and Bedrock and Anthropic through Butter set `t` to `p + c`, so they land here.
+2. Else, if `r > 0` and `p + c + r` is at most `t`, output is `c + r`. Vertex Gemini reports reasoning this way.
+3. Else, if `p > 0`, output is `t - p`. With no `prompt_tokens`, output is `c`, because the total may hold the prompt. Google reports thinking tokens as `thoughtsTokenCount`, but Butter's Gemini direct translation keeps them only in `total_tokens`, so Gemini direct lands here.
+
+The client's response body is unchanged. `/v1/messages` records Anthropic's `output_tokens`, which already includes thinking.
+
+Known limits:
+
+- Rule 3 records every token in the total that no other field names as output. Google's total also holds tool-use prompt tokens; Butter's Gemini direct translator sends no tools, so today it holds none.
+- Under rule 2, tool-use prompt tokens are recorded nowhere.
+- Perplexity reports reasoning and citation tokens outside the total. Butter does not record them.
+- Gemini direct streams record no tokens ([#195](https://github.com/Temikus/butter/issues/195)).
+- Anthropic direct streams record no tokens ([#193](https://github.com/Temikus/butter/issues/193)).
+
 ## AWS Bedrock
 
 The `bedrock` provider serves Claude and Amazon Nova chat, Cohere and Titan embeddings, and the Anthropic Messages API. Butter takes one Bedrock entry, and it must be named `bedrock`, so provider-level settings such as `timeout` and `max_attempts` apply to every alias. Credentials come from the AWS SDK's default chain (environment, shared config, instance role), or from the profile named in `aws_profile`.
@@ -470,7 +488,7 @@ In the response body and the stream's usage chunk:
 - `prompt_tokens_details.cached_tokens` and `cache_read_input_tokens` are the cache read tokens. `cache_creation_input_tokens` is the cache write tokens. Each is present when Bedrock reports it: Claude replies always carry them (0 when unused), Nova replies do not.
 - `total_tokens` is `prompt_tokens + completion_tokens`.
 
-App-key usage records `prompt_tokens` and `completion_tokens` for chat, streaming chat and embeddings. A streaming client needs no `stream_options` for this: when the request carries an app key, Butter turns the usage chunk on itself.
+App-key usage records `prompt_tokens` and output tokens (`completion_tokens`, which includes reasoning; see [App-key usage](#app-key-usage)) for chat and streaming chat, and `prompt_tokens` for embeddings. A streaming client needs no `stream_options` for this: when the request carries an app key, Butter turns the usage chunk on itself.
 
 ### Bedrock errors, timeouts and retries
 
@@ -595,6 +613,8 @@ Cost isolation comes from the route: an alias routes to one team's project, so i
 
 Chat and Claude responses carry Google's `model` value, not the alias, because the body is relayed as bytes. Embeddings responses are translated and carry the alias. Metrics and the cache key use the alias. `/v1/models` lists an alias only when it has a route under `routing.models`.
 
+Gemini's `completion_tokens` leaves out reasoning tokens. The body keeps Google's numbers, and app-key usage adds the reasoning tokens to output: see [App-key usage](#app-key-usage).
+
 ### Credentials
 
 Butter uses a service-account key only. Application Default Credentials and workload identity are not used: an entry without credentials fails startup.
@@ -632,7 +652,6 @@ A blocked reply has `finish_reason: "content_filter"`. Google omits the message 
 ### Not supported yet
 
 - Claude on `/v1/chat/completions`: a Claude alias returns 400 there. Use `/v1/messages`.
-- Reasoning tokens in app-key usage: for Gemini thinking models, Google's `completion_tokens` excludes reasoning tokens, so recorded output tokens are lower than billed output.
 
 ## Development
 

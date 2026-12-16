@@ -28,19 +28,57 @@ func InjectStreamOptions(body []byte) []byte {
 	return out
 }
 
+// openaiUsage is the OpenAI-format usage object. The reasoning details are a
+// struct value, not a pointer, so decoding them costs no allocation.
+type openaiUsage struct {
+	PromptTokens            int64 `json:"prompt_tokens"`
+	CompletionTokens        int64 `json:"completion_tokens"`
+	TotalTokens             int64 `json:"total_tokens"`
+	CompletionTokensDetails struct {
+		ReasoningTokens int64 `json:"reasoning_tokens"`
+	} `json:"completion_tokens_details"`
+}
+
+func (u *openaiUsage) output() int64 {
+	return outputTokens(u.PromptTokens, u.CompletionTokens,
+		u.CompletionTokensDetails.ReasoningTokens, u.TotalTokens)
+}
+
+// outputTokens returns the output tokens a provider bills for one usage
+// object. Some providers (Vertex Gemini) report reasoning outside
+// completion_tokens; others (OpenAI) count it inside, with total = p + c.
+//  1. total <= prompt + completion: completion.
+//  2. reasoning > 0 and prompt + completion + reasoning <= total:
+//     completion + reasoning. The total may also hold tool-use prompt
+//     tokens, which are input and stay out.
+//  3. Otherwise, if prompt > 0, total - prompt: the total holds tokens no
+//     field names. With no prompt count the total may include the prompt,
+//     so completion is kept.
+func outputTokens(prompt, completion, reasoning, total int64) int64 {
+	if total <= prompt+completion {
+		return completion
+	}
+	if reasoning > 0 && prompt+completion+reasoning <= total {
+		return completion + reasoning
+	}
+	if prompt > 0 {
+		return total - prompt
+	}
+	return completion
+}
+
 // usagePayload is a minimal struct for extracting token counts from a
 // provider response body without allocating a full response object.
 type usagePayload struct {
-	Usage struct {
-		PromptTokens     int64 `json:"prompt_tokens"`
-		CompletionTokens int64 `json:"completion_tokens"`
-	} `json:"usage"`
+	Usage openaiUsage `json:"usage"`
 }
 
-// ExtractUsage parses promptTokens and completionTokens from a JSON response
-// body. Returns zeros if the fields are absent or the body is not valid JSON.
-// Intended to be called in a background goroutine — correctness over speed.
-func ExtractUsage(body []byte) (promptTokens, completionTokens int64) {
+// ExtractUsage parses prompt and output tokens from a JSON response body.
+// Output is completion_tokens plus any reasoning the provider reports outside
+// it (see outputTokens). Returns zeros if the fields are absent or the body
+// is not valid JSON. Intended to be called in a background goroutine —
+// correctness over speed.
+func ExtractUsage(body []byte) (promptTokens, output int64) {
 	if len(body) == 0 {
 		return 0, 0
 	}
@@ -48,7 +86,7 @@ func ExtractUsage(body []byte) (promptTokens, completionTokens int64) {
 	if err := json.Unmarshal(body, &p); err != nil {
 		return 0, 0
 	}
-	return p.Usage.PromptTokens, p.Usage.CompletionTokens
+	return p.Usage.PromptTokens, p.Usage.output()
 }
 
 // anthropicUsagePayload is a minimal struct for extracting token counts from
@@ -168,15 +206,12 @@ func (s *AnthropicStreamUsageSink) Totals() (input, output int64) {
 // Not safe for concurrent use — intended to be called from a single
 // stream.Next() loop and read once via Totals() after the loop returns.
 type OpenAIStreamUsageSink struct {
-	prompt     int64
-	completion int64
+	prompt int64
+	output int64
 }
 
 type openaiChunkUsage struct {
-	Usage *struct {
-		PromptTokens     int64 `json:"prompt_tokens"`
-		CompletionTokens int64 `json:"completion_tokens"`
-	} `json:"usage"`
+	Usage *openaiUsage `json:"usage"`
 }
 
 const openaiSSEDataPrefix = "data: "
@@ -201,12 +236,14 @@ func (s *OpenAIStreamUsageSink) FeedChunk(chunk []byte) {
 	if cu.Usage.PromptTokens > 0 {
 		s.prompt = cu.Usage.PromptTokens
 	}
-	if cu.Usage.CompletionTokens > 0 {
-		s.completion = cu.Usage.CompletionTokens
+	// The formula uses this chunk's fields only, never a prompt from another.
+	if out := cu.Usage.output(); out > 0 {
+		s.output = out
 	}
 }
 
-// Totals returns the most recently observed prompt and completion token counts.
-func (s *OpenAIStreamUsageSink) Totals() (prompt, completion int64) {
-	return s.prompt, s.completion
+// Totals returns the most recently observed prompt and output token counts,
+// output as in ExtractUsage.
+func (s *OpenAIStreamUsageSink) Totals() (prompt, output int64) {
+	return s.prompt, s.output
 }

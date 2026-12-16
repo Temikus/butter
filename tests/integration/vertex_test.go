@@ -231,6 +231,40 @@ func TestVertex_GeminiStreamByAlias(t *testing.T) {
 	}
 }
 
+// Vertex Gemini reports reasoning outside completion_tokens, so the recorded
+// output is completion + reasoning. The client body is unchanged.
+func TestVertex_GeminiThinkingUsage(t *testing.T) {
+	env := newVertexEnv(t)
+	env.up.setReplies(func(r *vertexReplies) {
+		r.chat = vertexFixture(t, "gemini-thinking.json")
+		r.chatStream = vertexFixture(t, "gemini-thinking-stream.sse")
+	})
+	butter := vertexServer(t, env)
+
+	for _, tc := range []struct {
+		name, req, fixture string
+		output             int64
+	}{
+		// p18 c2 r1382 t1402
+		{"non-stream", `{"model":"gemini-flash","messages":[{"role":"user","content":"x"}]}`, "gemini-thinking.json", 2 + 1382},
+		// p18 c2 r1171 t1191, on the last content chunk
+		{"stream", `{"model":"gemini-flash","stream":true,"messages":[{"role":"user","content":"x"}]}`, "gemini-thinking-stream.sse", 2 + 1171},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key := vendKey(t, butter.URL)
+			status, body := post(t, butter.URL+"/v1/chat/completions", tc.req,
+				http.Header{"X-Butter-App-Key": {key}})
+			if status != http.StatusOK {
+				t.Fatalf("status %d: %s", status, body)
+			}
+			if want := vertexFixture(t, tc.fixture); !bytes.Equal(body, want) {
+				t.Errorf("body not relayed as is:\ngot  %s\nwant %s", body, want)
+			}
+			waitForUsage(t, butter.URL, key, modelUsage("gemini-flash", 18, tc.output))
+		})
+	}
+}
+
 func TestVertex_ClaudeMessages(t *testing.T) {
 	for _, tc := range []struct {
 		name, stream, action, fixture string

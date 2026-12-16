@@ -310,6 +310,188 @@ func TestOpenAIStreamUsageSink_LastWriteWins(t *testing.T) {
 	}
 }
 
+// --- Output-token formula, through ExtractUsage and FeedChunk ---
+
+// usageShapes are usage objects as providers send them. Each row names its
+// source. wantOutput is what an app key must record as output tokens.
+var usageShapes = []struct {
+	name       string
+	usage      string
+	wantPrompt int64
+	wantOutput int64
+}{
+	{
+		// OpenAI, Azure OpenAI, OpenRouter, Together: reasoning is inside
+		// completion_tokens and total = prompt + completion (Azure doc example).
+		name:       "reasoning inside completion",
+		usage:      `{"prompt_tokens":20,"completion_tokens":1843,"total_tokens":1863,"completion_tokens_details":{"reasoning_tokens":448}}`,
+		wantPrompt: 20, wantOutput: 1843,
+	},
+	{
+		// Bedrock Converse, Anthropic, Vertex Claude: butter writes total = p + c.
+		name:       "butter translated total",
+		usage:      `{"prompt_tokens":25,"completion_tokens":253,"total_tokens":278}`,
+		wantPrompt: 25, wantOutput: 253,
+	},
+	{
+		name:       "no total_tokens",
+		usage:      `{"prompt_tokens":10,"completion_tokens":5}`,
+		wantPrompt: 10, wantOutput: 5,
+	},
+	{
+		// Perplexity sonar-deep-research public sample: reasoning and citation
+		// tokens are top-level and outside the total.
+		name:       "perplexity sample",
+		usage:      `{"prompt_tokens":19,"completion_tokens":498,"total_tokens":517,"citation_tokens":2400,"reasoning_tokens":3600,"num_search_queries":20}`,
+		wantPrompt: 19, wantOutput: 498,
+	},
+	{
+		// Only completion_tokens_details.reasoning_tokens counts as reasoning;
+		// with the top-level field read, rule 2 would give 8.
+		name:       "top-level reasoning_tokens not read",
+		usage:      `{"prompt_tokens":10,"completion_tokens":5,"total_tokens":20,"reasoning_tokens":3}`,
+		wantPrompt: 10, wantOutput: 10,
+	},
+	{
+		// Vertex Gemini, live call from issue #189.
+		name:       "vertex gemini thinking",
+		usage:      `{"prompt_tokens":6,"completion_tokens":5,"total_tokens":288,"completion_tokens_details":{"reasoning_tokens":277}}`,
+		wantPrompt: 6, wantOutput: 282,
+	},
+	{
+		// Vertex gemini-3.5-flash, live, not streamed.
+		name:       "vertex gemini-3.5-flash",
+		usage:      `{"completion_tokens":2,"completion_tokens_details":{"reasoning_tokens":1382},"extra_properties":{"google":{"traffic_type":"ON_DEMAND"}},"prompt_tokens":18,"total_tokens":1402}`,
+		wantPrompt: 18, wantOutput: 1384,
+	},
+	{
+		// Vertex gemini-3.5-flash, live, usage from the stream.
+		name:       "vertex gemini-3.5-flash stream usage",
+		usage:      `{"completion_tokens":2,"completion_tokens_details":{"reasoning_tokens":1171},"prompt_tokens":18,"total_tokens":1191}`,
+		wantPrompt: 18, wantOutput: 1173,
+	},
+	{
+		// Gemini Developer API OpenAI endpoint (forum post) and Gemini direct
+		// through butter: hidden tokens show only in the total.
+		name:       "reasoning only in total",
+		usage:      `{"prompt_tokens":15,"completion_tokens":18,"total_tokens":175}`,
+		wantPrompt: 15, wantOutput: 160,
+	},
+	{
+		// Google totals also hold tool-use prompt tokens; rule 2 keeps them out.
+		name:       "total includes tool-use tokens",
+		usage:      `{"prompt_tokens":14,"completion_tokens":21,"total_tokens":133,"completion_tokens_details":{"reasoning_tokens":78}}`,
+		wantPrompt: 14, wantOutput: 99,
+	},
+	{
+		name:       "total below prompt plus completion",
+		usage:      `{"prompt_tokens":10,"completion_tokens":5,"total_tokens":12}`,
+		wantPrompt: 10, wantOutput: 5,
+	},
+	{
+		name:       "reasoning larger than the gap",
+		usage:      `{"prompt_tokens":10,"completion_tokens":5,"total_tokens":20,"completion_tokens_details":{"reasoning_tokens":50}}`,
+		wantPrompt: 10, wantOutput: 10,
+	},
+	{
+		// /v1/embeddings body.
+		name:       "embeddings",
+		usage:      `{"prompt_tokens":8,"total_tokens":8}`,
+		wantPrompt: 8, wantOutput: 0,
+	},
+	{
+		// Groq API reference example, with its time fields.
+		name:       "groq timings",
+		usage:      `{"queue_time":0.037,"prompt_tokens":18,"prompt_time":0.000680,"completion_tokens":556,"completion_time":0.463,"total_tokens":574,"total_time":0.464}`,
+		wantPrompt: 18, wantOutput: 556,
+	},
+	{
+		// No prompt count: the total may include the prompt, so rule 3 is
+		// not applied.
+		name:       "total without prompt_tokens",
+		usage:      `{"completion_tokens":7,"total_tokens":20}`,
+		wantPrompt: 0, wantOutput: 7,
+	},
+}
+
+func TestExtractUsage_OutputTokens(t *testing.T) {
+	for _, tc := range usageShapes {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"id":"chatcmpl-1","choices":[{"message":{"content":"hi"}}],"usage":` + tc.usage + `}`
+			pt, out := ExtractUsage([]byte(body))
+			if pt != tc.wantPrompt || out != tc.wantOutput {
+				t.Errorf("ExtractUsage = (%d, %d), want (%d, %d)", pt, out, tc.wantPrompt, tc.wantOutput)
+			}
+		})
+	}
+}
+
+func TestOpenAIStreamUsageSink_OutputTokens(t *testing.T) {
+	for _, tc := range usageShapes {
+		t.Run(tc.name, func(t *testing.T) {
+			sink := &OpenAIStreamUsageSink{}
+			sink.FeedChunk([]byte(`data: {"id":"chatcmpl-s","choices":[{"index":0,"delta":{"content":"Hi"}}]}`))
+			sink.FeedChunk([]byte(`data: {"id":"chatcmpl-s","choices":[],"usage":` + tc.usage + `}`))
+			sink.FeedChunk([]byte(`data: [DONE]`))
+			pt, out := sink.Totals()
+			if pt != tc.wantPrompt || out != tc.wantOutput {
+				t.Errorf("Totals = (%d, %d), want (%d, %d)", pt, out, tc.wantPrompt, tc.wantOutput)
+			}
+		})
+	}
+}
+
+func TestOpenAIStreamUsageSink_UsageOnLastContentChunk(t *testing.T) {
+	// Vertex Gemini sends usage once, on the finish_reason chunk; earlier
+	// chunks carry no usage key.
+	sink := &OpenAIStreamUsageSink{}
+	for _, c := range []string{
+		`data: {"choices":[{"delta":{"content":"4","role":"assistant"},"index":0}],"model":"google/gemini-3.5-flash","object":"chat.completion.chunk"}`,
+		`data: {"choices":[{"delta":{"content":"6","role":"assistant"},"finish_reason":"stop","index":0}],"model":"google/gemini-3.5-flash","object":"chat.completion.chunk","usage":{"completion_tokens":2,"completion_tokens_details":{"reasoning_tokens":1171},"prompt_tokens":18,"total_tokens":1191}}`,
+		`data: [DONE]`,
+	} {
+		sink.FeedChunk([]byte(c))
+	}
+	if pt, out := sink.Totals(); pt != 18 || out != 1173 {
+		t.Errorf("Totals = (%d, %d), want (18, 1173)", pt, out)
+	}
+}
+
+func TestOpenAIStreamUsageSink_UsageNullChunks(t *testing.T) {
+	sink := &OpenAIStreamUsageSink{}
+	for _, c := range []string{
+		`data: {"choices":[{"index":0,"delta":{"content":"Hi"}}],"usage":null}`,
+		`data: {"choices":[],"usage":{"prompt_tokens":6,"completion_tokens":5,"total_tokens":288,"completion_tokens_details":{"reasoning_tokens":277}}}`,
+		`data: {"choices":[{"index":0,"delta":{}}],"usage":null}`,
+	} {
+		sink.FeedChunk([]byte(c))
+	}
+	if pt, out := sink.Totals(); pt != 6 || out != 282 {
+		t.Errorf("Totals = (%d, %d), want (6, 282)", pt, out)
+	}
+}
+
+func TestOpenAIStreamUsageSink_TwoUsageChunksLastWins(t *testing.T) {
+	sink := &OpenAIStreamUsageSink{}
+	sink.FeedChunk([]byte(`data: {"choices":[],"usage":{"prompt_tokens":6,"completion_tokens":1,"total_tokens":100,"completion_tokens_details":{"reasoning_tokens":93}}}`))
+	sink.FeedChunk([]byte(`data: {"choices":[],"usage":{"prompt_tokens":6,"completion_tokens":5,"total_tokens":288,"completion_tokens_details":{"reasoning_tokens":277}}}`))
+	if pt, out := sink.Totals(); pt != 6 || out != 282 {
+		t.Errorf("Totals = (%d, %d), want (6, 282)", pt, out)
+	}
+}
+
+func TestOpenAIStreamUsageSink_FormulaPerChunk(t *testing.T) {
+	// The second chunk has no prompt_tokens. Its total is not combined with
+	// the first chunk's prompt, and with no prompt of its own it keeps
+	// completion_tokens (20 would count a cumulative prompt twice).
+	sink := &OpenAIStreamUsageSink{}
+	sink.FeedChunk([]byte(`data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`))
+	sink.FeedChunk([]byte(`data: {"choices":[],"usage":{"completion_tokens":7,"total_tokens":20}}`))
+	if pt, out := sink.Totals(); pt != 10 || out != 7 {
+		t.Errorf("Totals = (%d, %d), want (10, 7)", pt, out)
+	}
+}
+
 // --- InjectStreamOptions tests ---
 
 func TestInjectStreamOptions_AddsWhenAbsent(t *testing.T) {
@@ -374,6 +556,58 @@ func TestInjectStreamOptions_InvalidJSON(t *testing.T) {
 	result := InjectStreamOptions(body)
 	if string(result) != string(body) {
 		t.Errorf("expected unchanged body for invalid JSON")
+	}
+}
+
+// Benchmark payloads. The Vertex rows use the usage numbers of a live
+// gemini-3.5-flash call with thinking; the body shape follows the fixtures
+// in internal/provider/vertex/testdata.
+const (
+	benchContentChunk     = `data: {"id":"chatcmpl-b","object":"chat.completion.chunk","created":1796772007,"model":"gpt-4o-mini","choices":[{"index":0,"delta":{"content":"Hello, world"},"finish_reason":null}]}`
+	benchUsageNullChunk   = `data: {"id":"chatcmpl-b","object":"chat.completion.chunk","created":1796772007,"model":"gpt-4o-mini","choices":[{"index":0,"delta":{"content":"Hello, world"},"finish_reason":null}],"usage":null}`
+	benchOpenAIUsageChunk = `data: {"id":"chatcmpl-b","object":"chat.completion.chunk","created":1796772007,"model":"gpt-4o-mini","choices":[],"usage":{"prompt_tokens":20,"completion_tokens":1843,"total_tokens":1863,"prompt_tokens_details":{"cached_tokens":0,"audio_tokens":0},"completion_tokens_details":{"reasoning_tokens":448,"audio_tokens":0,"accepted_prediction_tokens":0,"rejected_prediction_tokens":0}}}`
+	benchVertexUsageChunk = `data: {"choices":[{"delta":{"content":"46","role":"assistant"},"finish_reason":"stop","index":0,"logprobs":null}],"created":1796772007,"id":"p5AYa9P3F9nXqMgP9__DmAs","model":"google/gemini-3.5-flash","object":"chat.completion.chunk","system_fingerprint":"","usage":{"completion_tokens":2,"completion_tokens_details":{"reasoning_tokens":1171},"extra_properties":{"google":{"traffic_type":"ON_DEMAND"}},"prompt_tokens":18,"total_tokens":1191}}`
+
+	benchOpenAIBody = `{"id":"chatcmpl-b","object":"chat.completion","created":1796772007,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"Hello, world"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":1843,"total_tokens":1863,"prompt_tokens_details":{"cached_tokens":0,"audio_tokens":0},"completion_tokens_details":{"reasoning_tokens":448,"audio_tokens":0,"accepted_prediction_tokens":0,"rejected_prediction_tokens":0}}}`
+	benchVertexBody = `{"choices":[{"finish_reason":"stop","index":0,"logprobs":null,"message":{"content":"46","role":"assistant"}}],"created":1796772007,"id":"p5AYa9P3F9nXqMgP9__DmAs","model":"google/gemini-3.5-flash","object":"chat.completion","system_fingerprint":"","usage":{"completion_tokens":2,"completion_tokens_details":{"reasoning_tokens":1382},"extra_properties":{"google":{"traffic_type":"ON_DEMAND"}},"prompt_tokens":18,"total_tokens":1402}}`
+)
+
+func BenchmarkOpenAIStreamUsageSink(b *testing.B) {
+	for _, bc := range []struct {
+		name  string
+		chunk string
+	}{
+		{"content_chunk", benchContentChunk},
+		{"content_chunk_usage_null", benchUsageNullChunk},
+		{"openai_usage_chunk", benchOpenAIUsageChunk},
+		{"vertex_thinking_usage_chunk", benchVertexUsageChunk},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			chunk := []byte(bc.chunk)
+			sink := &OpenAIStreamUsageSink{}
+			b.ReportAllocs()
+			for b.Loop() {
+				sink.FeedChunk(chunk)
+			}
+		})
+	}
+}
+
+func BenchmarkExtractUsage(b *testing.B) {
+	for _, bc := range []struct {
+		name string
+		body string
+	}{
+		{"openai", benchOpenAIBody},
+		{"vertex_thinking", benchVertexBody},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			body := []byte(bc.body)
+			b.ReportAllocs()
+			for b.Loop() {
+				_, _ = ExtractUsage(body)
+			}
+		})
 	}
 }
 

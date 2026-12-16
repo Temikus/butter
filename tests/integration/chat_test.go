@@ -128,6 +128,27 @@ func TestChat_GeminiTranslation(t *testing.T) {
 	}
 }
 
+// Gemini direct leaves thoughts out of candidatesTokenCount but in the total,
+// so the recorded output is candidates + thoughts. Not streamed: Gemini
+// direct streams record no usage (#195).
+func TestChat_GeminiThinkingUsage(t *testing.T) {
+	mock := mockGemini(t, geminiThinking(t))
+	butter := newServerCfg().
+		withProvider("gemini", mock.URL).
+		withDefault("gemini").
+		withAppKeys(false).
+		build(t)
+	key := vendKey(t, butter.URL)
+
+	status, body := post(t, butter.URL+"/v1/chat/completions",
+		`{"model":"gemini-3.5-flash","messages":[{"role":"user","content":"x"}]}`,
+		http.Header{"X-Butter-App-Key": {key}})
+	if status != http.StatusOK {
+		t.Fatalf("status %d: %s", status, body)
+	}
+	waitForUsage(t, butter.URL, key, modelUsage("gemini-3.5-flash", 18, 2+1801))
+}
+
 func TestChat_ModelBasedRouting(t *testing.T) {
 	var openaiCalls, anthropicCalls atomic.Int32
 
