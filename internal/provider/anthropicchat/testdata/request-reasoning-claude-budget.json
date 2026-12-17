@@ -1,0 +1,41 @@
+{
+  "alias": {
+    "id": "claude-haiku-4-5@20251001"
+  },
+  "openai": {
+    "model": "m",
+    "reasoning_effort": "high",
+    "thinking": {
+      "type": "enabled",
+      "budget_tokens": 2048
+    },
+    "max_tokens": 8000,
+    "messages": [
+      {
+        "role": "user",
+        "content": "Why is the sky blue?"
+      }
+    ]
+  },
+  "stream": false,
+  "include_usage": false,
+  "messages": {
+    "anthropic_version": "vertex-2023-10-16",
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Why is the sky blue?"
+          }
+        ]
+      }
+    ],
+    "thinking": {
+      "type": "enabled",
+      "budget_tokens": 2048
+    },
+    "max_tokens": 8000
+  }
+}

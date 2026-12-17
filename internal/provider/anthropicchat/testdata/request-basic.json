@@ -1,0 +1,114 @@
+{
+  "alias": {
+    "id": "claude-sonnet-4-6"
+  },
+  "openai": {
+    "model": "m",
+    "provider": "vertex",
+    "user": "u1",
+    "metadata": {
+      "k": "v"
+    },
+    "store": false,
+    "n": 1,
+    "stream": true,
+    "stream_options": {
+      "include_usage": true
+    },
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are terse."
+      },
+      {
+        "role": "developer",
+        "content": [
+          {
+            "type": "text",
+            "text": "Answer in English."
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": "Hi"
+      },
+      {
+        "role": "assistant",
+        "content": "Hello."
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Name a colour."
+          },
+          {
+            "type": "text",
+            "text": "One word."
+          }
+        ]
+      }
+    ],
+    "max_completion_tokens": 256,
+    "temperature": 0.5,
+    "top_p": 0.9,
+    "stop": "END"
+  },
+  "stream": true,
+  "include_usage": true,
+  "messages": {
+    "anthropic_version": "vertex-2023-10-16",
+    "system": [
+      {
+        "type": "text",
+        "text": "You are terse."
+      },
+      {
+        "type": "text",
+        "text": "Answer in English."
+      }
+    ],
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Hi"
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Hello."
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Name a colour."
+          },
+          {
+            "type": "text",
+            "text": "One word."
+          }
+        ]
+      }
+    ],
+    "max_tokens": 256,
+    "temperature": 0.5,
+    "top_p": 0.9,
+    "stop_sequences": [
+      "END"
+    ],
+    "stream": true
+  }
+}
