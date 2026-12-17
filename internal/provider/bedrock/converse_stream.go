@@ -2,17 +2,15 @@ package bedrock
 
 import (
 	"context"
-	"encoding/base64"
 	"io"
 	"net/http"
-	"strconv"
-	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime"
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime/types"
 
 	"github.com/temikus/butter/internal/provider"
+	"github.com/temikus/butter/internal/provider/oaichat"
 )
 
 // newConverseStream wraps a ConverseStream result of alias m as OpenAI
@@ -31,20 +29,20 @@ func newConverseStream(ctx context.Context, out *bedrockruntime.ConverseStreamOu
 		ctx:             ctx,
 		es:              es,
 		events:          es.Events(),
-		head:            streamHead(completionID(out.ResultMetadata), m.alias),
+		head:            oaichat.StreamHead(completionID(out.ResultMetadata), m.alias),
 		includeUsage:    includeUsage,
 		reasoningBlock:  -1,
 		outputToolBlock: -1,
 	}, nil
 }
 
-// chatStream turns ConverseStream events into OpenAI chunks. Each chunk
-// is built once by appending to a shared head; no JSON is marshalled.
+// chatStream turns ConverseStream events into OpenAI chunks, which the
+// oaichat chunk writers build.
 type chatStream struct {
 	ctx          context.Context
 	es           *bedrockruntime.ConverseStreamEventStream
 	events       <-chan types.ConverseStreamOutput
-	head         []byte // `data: {"id":…,"object":…,"created":…,"model":…,`
+	head         []byte // from oaichat.StreamHead
 	includeUsage bool
 
 	tools          []streamTool // in start order; the slice index is the OpenAI index
@@ -60,17 +58,6 @@ type chatStream struct {
 type streamTool struct {
 	block   int32 // Converse content block index
 	hasArgs bool  // an argument fragment was sent
-}
-
-func streamHead(id, alias string) []byte {
-	b := make([]byte, 0, 96+len(id)+len(alias))
-	b = append(b, `data: {"id":`...)
-	b = appendJSONString(b, id)
-	b = append(b, `,"object":"chat.completion.chunk","created":`...)
-	b = strconv.AppendInt(b, time.Now().Unix(), 10)
-	b = append(b, `,"model":`...)
-	b = appendJSONString(b, alias)
-	return append(b, ',')
 }
 
 // Next returns the next chunk, io.EOF at the end of the stream, or the
@@ -107,9 +94,7 @@ func (s *chatStream) Close() error {
 func (s *chatStream) chunk(ev types.ConverseStreamOutput) []byte {
 	switch v := ev.(type) {
 	case *types.ConverseStreamOutputMemberMessageStart:
-		b := s.begin(0)
-		b = append(b, `{"role":"assistant","content":""}`...)
-		return endChoice(b, "")
+		return oaichat.RoleChunk(s.head)
 	case *types.ConverseStreamOutputMemberContentBlockStart:
 		tu, ok := v.Value.Start.(*types.ContentBlockStartMemberToolUse)
 		if !ok {
@@ -122,15 +107,7 @@ func (s *chatStream) chunk(ev types.ConverseStreamOutput) []byte {
 		}
 		i := len(s.tools)
 		s.tools = append(s.tools, streamTool{block: aws.ToInt32(v.Value.ContentBlockIndex)})
-		b := s.begin(64 + len(id) + len(name))
-		b = append(b, `{"tool_calls":[{"index":`...)
-		b = strconv.AppendInt(b, int64(i), 10)
-		b = append(b, `,"id":`...)
-		b = appendJSONString(b, id)
-		b = append(b, `,"type":"function","function":{"name":`...)
-		b = appendJSONString(b, name)
-		b = append(b, `,"arguments":""}}]}`...)
-		return endChoice(b, "")
+		return oaichat.ToolStartChunk(s.head, i, id, name)
 	case *types.ConverseStreamOutputMemberContentBlockDelta:
 		return s.delta(aws.ToInt32(v.Value.ContentBlockIndex), v.Value.Delta)
 	case *types.ConverseStreamOutputMemberContentBlockStop:
@@ -150,18 +127,12 @@ func (s *chatStream) chunk(ev types.ConverseStreamOutput) []byte {
 		s.tools[i].hasArgs = true
 		return s.toolArgs(i, "{}")
 	case *types.ConverseStreamOutputMemberMessageStop:
-		b := s.begin(0)
-		b = append(b, "{}"...)
-		return endChoice(b, outputToolFinish(finishReason(v.Value.StopReason), s.outputToolSeen, len(s.tools) > 0))
+		return oaichat.FinishChunk(s.head, oaichat.OutputToolFinish(finishReason(v.Value.StopReason), s.outputToolSeen, len(s.tools) > 0))
 	case *types.ConverseStreamOutputMemberMetadata:
 		if !s.includeUsage {
 			return nil
 		}
-		b := make([]byte, 0, len(s.head)+192)
-		b = append(b, s.head...)
-		b = append(b, `"choices":[],"usage":`...)
-		b = appendUsage(b, v.Value.Usage)
-		return append(b, '}')
+		return oaichat.UsageChunk(s.head, converseUsage(v.Value.Usage))
 	}
 	return nil
 }
@@ -198,49 +169,24 @@ func (s *chatStream) reasoning(block int32, d types.ReasoningContentBlockDelta) 
 		s.reasoningBlock = block
 		s.reasoningCount++
 	}
-	n := int64(s.reasoningCount - 1)
+	n := s.reasoningCount - 1
 	switch v := d.(type) {
 	case *types.ReasoningContentBlockDeltaMemberText:
-		b := s.begin(96 + 2*len(v.Value))
-		b = append(b, `{"reasoning_content":`...)
-		b = appendJSONString(b, v.Value)
-		b = append(b, `,"thinking_blocks":[{"type":"thinking","index":`...)
-		b = strconv.AppendInt(b, n, 10)
-		b = append(b, `,"thinking":`...)
-		b = appendJSONString(b, v.Value)
-		return endChoice(append(b, "}]}"...), "")
+		return oaichat.ThinkingChunk(s.head, n, v.Value)
 	case *types.ReasoningContentBlockDeltaMemberSignature:
-		b := s.begin(112 + len(v.Value))
-		b = append(b, `{"reasoning_content":"","thinking_blocks":[{"type":"thinking","index":`...)
-		b = strconv.AppendInt(b, n, 10)
-		b = append(b, `,"thinking":"","signature":`...)
-		b = appendJSONString(b, v.Value)
-		return endChoice(append(b, "}]}"...), "")
+		return oaichat.SignatureChunk(s.head, n, v.Value)
 	case *types.ReasoningContentBlockDeltaMemberRedactedContent:
-		b := s.begin(96 + base64.StdEncoding.EncodedLen(len(v.Value)))
-		b = append(b, `{"reasoning_content":"","thinking_blocks":[{"type":"redacted_thinking","index":`...)
-		b = strconv.AppendInt(b, n, 10)
-		b = append(b, `,"data":"`...)
-		b = base64.StdEncoding.AppendEncode(b, v.Value)
-		return endChoice(append(b, `"}]}`...), "")
+		return oaichat.RedactedThinkingChunk(s.head, n, v.Value)
 	}
 	return nil
 }
 
 func (s *chatStream) content(text string) []byte {
-	b := s.begin(16 + len(text))
-	b = append(b, `{"content":`...)
-	b = appendJSONString(b, text)
-	return endChoice(append(b, '}'), "")
+	return oaichat.ContentChunk(s.head, text)
 }
 
 func (s *chatStream) toolArgs(i int, frag string) []byte {
-	b := s.begin(64 + len(frag))
-	b = append(b, `{"tool_calls":[{"index":`...)
-	b = strconv.AppendInt(b, int64(i), 10)
-	b = append(b, `,"function":{"arguments":`...)
-	b = appendJSONString(b, frag)
-	return endChoice(append(b, "}}]}"...), "")
+	return oaichat.ToolArgsChunk(s.head, i, frag)
 }
 
 // tool returns the OpenAI index of the tool call in a content block, or -1.
@@ -251,22 +197,4 @@ func (s *chatStream) tool(block int32) int {
 		}
 	}
 	return -1
-}
-
-// begin starts a chunk up to its delta. n is the expected delta size; the
-// escaped text may need more, which append handles.
-func (s *chatStream) begin(n int) []byte {
-	b := make([]byte, 0, len(s.head)+n+96)
-	b = append(b, s.head...)
-	return append(b, `"choices":[{"index":0,"delta":`...)
-}
-
-// endChoice closes a chunk begun by begin. An empty reason is null.
-func endChoice(b []byte, reason string) []byte {
-	if reason == "" {
-		return append(b, `,"finish_reason":null}]}`...)
-	}
-	b = append(b, `,"finish_reason":"`...)
-	b = append(b, reason...)
-	return append(b, `"}]}`...)
 }

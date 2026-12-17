@@ -3,14 +3,12 @@ package bedrock
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
 	"slices"
 	"strconv"
 	"time"
-	"unicode/utf8"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsmiddleware "github.com/aws/aws-sdk-go-v2/aws/middleware"
@@ -21,6 +19,7 @@ import (
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 
 	"github.com/temikus/butter/internal/provider"
+	"github.com/temikus/butter/internal/provider/oaichat"
 )
 
 // translateConverseResponse builds the OpenAI chat.completion body for a
@@ -38,38 +37,12 @@ func translateConverseResponse(out *bedrockruntime.ConverseOutput, m *model) ([]
 	for _, cb := range msg.Value.Content {
 		p.add(cb)
 	}
-
-	b := make([]byte, 0, 256+len(m.alias)+len(p.text)+len(p.reasoning)+len(p.blocks)+len(p.tools)+len(p.output))
-	b = append(b, `{"id":`...)
-	b = appendJSONString(b, completionID(out.ResultMetadata))
-	b = append(b, `,"object":"chat.completion","created":`...)
-	b = strconv.AppendInt(b, time.Now().Unix(), 10)
-	b = append(b, `,"model":`...)
-	b = appendJSONString(b, m.alias)
-	b = append(b, `,"choices":[{"index":0,"message":{"role":"assistant","content":`...)
-	b = p.appendMessage(b)
-	b = append(b, `},"finish_reason":"`...)
-	b = append(b, outputToolFinish(finishReason(out.StopReason), p.hasOutput, len(p.tools) > 0)...)
-	b = append(b, `"}],"usage":`...)
-	b = appendUsage(b, out.Usage)
-	return append(b, '}'), nil
+	return oaichat.Completion(completionID(out.ResultMetadata), m.alias, &p.reply, finishReason(out.StopReason), converseUsage(out.Usage)), nil
 }
 
-// outputToolFinish applies the output tool's rule to an OpenAI finish
-// reason: a tool_use stop that called only the output tool is a stop.
-func outputToolFinish(reason string, output, clientTools bool) string {
-	if output && !clientTools && reason == "tool_calls" {
-		return "stop"
-	}
-	return reason
-}
-
-// messageParts collects a message's blocks as escaped JSON, so the body is
-// written once.
+// messageParts decodes a message's blocks into an OpenAI reply.
 type messageParts struct {
-	text, reasoning, blocks, tools []byte
-	output                         []byte // the output tool's input: the content
-	hasText, hasOutput             bool
+	reply oaichat.Reply
 
 	md         middleware.Metadata // holds the body keepConverseBody kept
 	kept       []keptToolInput
@@ -80,25 +53,14 @@ type messageParts struct {
 func (p *messageParts) add(cb types.ContentBlock) {
 	switch v := cb.(type) {
 	case *types.ContentBlockMemberText:
-		p.hasText = true
-		p.text = appendJSONStringBody(p.text, v.Value)
+		p.reply.AddText(v.Value)
 	case *types.ContentBlockMemberToolUse:
 		args := p.toolInput(&v.Value)
 		if aws.ToString(v.Value.Name) == outputToolName {
-			p.hasOutput = true
-			p.output = appendJSONStringBody(p.output, args)
+			p.reply.AddOutput(args)
 			return
 		}
-		if len(p.tools) > 0 {
-			p.tools = append(p.tools, ',')
-		}
-		p.tools = append(p.tools, `{"id":`...)
-		p.tools = appendJSONString(p.tools, aws.ToString(v.Value.ToolUseId))
-		p.tools = append(p.tools, `,"type":"function","function":{"name":`...)
-		p.tools = appendJSONString(p.tools, aws.ToString(v.Value.Name))
-		p.tools = append(p.tools, `,"arguments":`...)
-		p.tools = appendJSONString(p.tools, args)
-		p.tools = append(p.tools, "}}"...)
+		p.reply.AddToolCall(aws.ToString(v.Value.ToolUseId), aws.ToString(v.Value.Name), args)
 	case *types.ContentBlockMemberReasoningContent:
 		p.addReasoning(v.Value)
 	}
@@ -107,56 +69,10 @@ func (p *messageParts) add(cb types.ContentBlock) {
 func (p *messageParts) addReasoning(rc types.ReasoningContentBlock) {
 	switch r := rc.(type) {
 	case *types.ReasoningContentBlockMemberReasoningText:
-		if len(p.blocks) > 0 {
-			p.blocks = append(p.blocks, ',')
-		}
-		t := aws.ToString(r.Value.Text)
-		p.reasoning = appendJSONStringBody(p.reasoning, t)
-		p.blocks = append(p.blocks, `{"type":"thinking","thinking":`...)
-		p.blocks = appendJSONString(p.blocks, t)
-		if r.Value.Signature != nil {
-			p.blocks = append(p.blocks, `,"signature":`...)
-			p.blocks = appendJSONString(p.blocks, *r.Value.Signature)
-		}
-		p.blocks = append(p.blocks, '}')
+		p.reply.AddThinking(aws.ToString(r.Value.Text), r.Value.Signature)
 	case *types.ReasoningContentBlockMemberRedactedContent:
-		if len(p.blocks) > 0 {
-			p.blocks = append(p.blocks, ',')
-		}
-		p.blocks = append(p.blocks, `{"type":"redacted_thinking","data":"`...)
-		p.blocks = base64.StdEncoding.AppendEncode(p.blocks, r.Value)
-		p.blocks = append(p.blocks, `"}`...)
+		p.reply.AddRedactedThinking(r.Value)
 	}
-}
-
-// appendMessage writes the message from its content value on. Content is
-// null only for a tool-call-only message, as OpenAI sends it. The output
-// tool's input replaces any text, so content parses as JSON.
-func (p *messageParts) appendMessage(b []byte) []byte {
-	if p.hasOutput {
-		b = append(b, '"')
-		b = append(b, p.output...)
-		b = append(b, '"')
-	} else if p.hasText || len(p.tools) == 0 {
-		b = append(b, '"')
-		b = append(b, p.text...)
-		b = append(b, '"')
-	} else {
-		b = append(b, "null"...)
-	}
-	if len(p.blocks) > 0 {
-		b = append(b, `,"reasoning_content":"`...)
-		b = append(b, p.reasoning...)
-		b = append(b, `","thinking_blocks":[`...)
-		b = append(b, p.blocks...)
-		b = append(b, ']')
-	}
-	if len(p.tools) > 0 {
-		b = append(b, `,"tool_calls":[`...)
-		b = append(b, p.tools...)
-		b = append(b, ']')
-	}
-	return b
 }
 
 // completionID names the completion after the AWS request ID, which the
@@ -327,91 +243,18 @@ func finishReason(r types.StopReason) string {
 	return "stop"
 }
 
-// appendUsage writes an OpenAI usage object. Converse inputTokens excludes
-// cached tokens, so prompt_tokens adds cache reads and writes back.
-func appendUsage(b []byte, u *types.TokenUsage) []byte {
+// converseUsage reads Converse token counts. Converse inputTokens excludes
+// cached tokens, as oaichat.Usage.Input does.
+func converseUsage(u *types.TokenUsage) oaichat.Usage {
 	if u == nil {
-		u = &types.TokenUsage{}
+		return oaichat.Usage{}
 	}
-	read, write := int64(aws.ToInt32(u.CacheReadInputTokens)), int64(aws.ToInt32(u.CacheWriteInputTokens))
-	prompt := int64(aws.ToInt32(u.InputTokens)) + read + write
-	completion := int64(aws.ToInt32(u.OutputTokens))
-	b = append(b, `{"prompt_tokens":`...)
-	b = strconv.AppendInt(b, prompt, 10)
-	b = append(b, `,"completion_tokens":`...)
-	b = strconv.AppendInt(b, completion, 10)
-	b = append(b, `,"total_tokens":`...)
-	b = strconv.AppendInt(b, prompt+completion, 10)
-	if u.CacheReadInputTokens != nil {
-		b = append(b, `,"prompt_tokens_details":{"cached_tokens":`...)
-		b = strconv.AppendInt(b, read, 10)
-		b = append(b, `},"cache_read_input_tokens":`...)
-		b = strconv.AppendInt(b, read, 10)
+	return oaichat.Usage{
+		Input:         int64(aws.ToInt32(u.InputTokens)),
+		Output:        int64(aws.ToInt32(u.OutputTokens)),
+		CacheRead:     int64(aws.ToInt32(u.CacheReadInputTokens)),
+		CacheWrite:    int64(aws.ToInt32(u.CacheWriteInputTokens)),
+		HasCacheRead:  u.CacheReadInputTokens != nil,
+		HasCacheWrite: u.CacheWriteInputTokens != nil,
 	}
-	if u.CacheWriteInputTokens != nil {
-		b = append(b, `,"cache_creation_input_tokens":`...)
-		b = strconv.AppendInt(b, write, 10)
-	}
-	return append(b, '}')
-}
-
-// appendJSONString appends s as a quoted JSON string.
-func appendJSONString[S string | []byte](dst []byte, s S) []byte {
-	dst = append(dst, '"')
-	dst = appendJSONStringBody(dst, s)
-	return append(dst, '"')
-}
-
-// appendJSONStringBody appends s escaped as encoding/json does with HTML
-// escaping off: invalid UTF-8 becomes U+FFFD, and U+2028 and U+2029 are
-// escaped because JavaScript treats them as line ends.
-func appendJSONStringBody[S string | []byte](dst []byte, s S) []byte {
-	start := 0
-	for i := 0; i < len(s); {
-		c := s[i]
-		if c < utf8.RuneSelf {
-			if c >= 0x20 && c != '"' && c != '\\' {
-				i++
-				continue
-			}
-			dst = appendEscapedASCII(append(dst, s[start:i]...), c)
-			i++
-			start = i
-			continue
-		}
-		// At most 4 bytes: for a []byte the conversion stays on the stack.
-		r, size := utf8.DecodeRuneInString(string(s[i:min(i+utf8.UTFMax, len(s))]))
-		switch {
-		case r == utf8.RuneError && size == 1:
-			dst = utf8.AppendRune(append(dst, s[start:i]...), utf8.RuneError)
-		case r == 0x2028 || r == 0x2029:
-			dst = append(append(dst, s[start:i]...), '\\', 'u', '2', '0', '2', hexDigits[r&0xf])
-		default:
-			i += size
-			continue
-		}
-		i += size
-		start = i
-	}
-	return append(dst, s[start:]...)
-}
-
-const hexDigits = "0123456789abcdef"
-
-func appendEscapedASCII(dst []byte, c byte) []byte {
-	switch c {
-	case '"', '\\':
-		return append(dst, '\\', c)
-	case '\n':
-		return append(dst, '\\', 'n')
-	case '\r':
-		return append(dst, '\\', 'r')
-	case '\t':
-		return append(dst, '\\', 't')
-	case '\b':
-		return append(dst, '\\', 'b')
-	case '\f':
-		return append(dst, '\\', 'f')
-	}
-	return append(dst, '\\', 'u', '0', '0', hexDigits[c>>4], hexDigits[c&0xf])
 }

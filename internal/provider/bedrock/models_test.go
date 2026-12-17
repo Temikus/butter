@@ -12,6 +12,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 
 	"github.com/temikus/butter/internal/provider"
+	"github.com/temikus/butter/internal/provider/oaichat"
 )
 
 const testProfileARN = "arn:aws:bedrock:us-west-2:111122223333:application-inference-profile/EXAMPLE"
@@ -345,19 +346,19 @@ func TestThinkingBudgets(t *testing.T) {
 	}
 	for _, name := range []string{"c", "anthropic.claude-3-7-sonnet-20250219-v1:0"} {
 		m, _ := p.resolveModel(name)
-		got := []int32{m.budgets.budget("minimal"), m.budgets.budget("low"), m.budgets.budget("medium"), m.budgets.budget("max"), m.budgets.budget("none")}
+		got := []int32{m.budgets.Budget("minimal"), m.budgets.Budget("low"), m.budgets.Budget("medium"), m.budgets.Budget("max"), m.budgets.Budget("none")}
 		if want := []int32{1024, 2000, 2048, 32000, 0}; !slices.Equal(got, want) {
 			t.Errorf("%s: budgets = %v, want %v", name, got, want)
 		}
 	}
-	if defaultThinkingBudgets != (thinkingBudgets{1024, 1024, 2048, 4096, 8192, 16384}) {
-		t.Errorf("defaults changed: %v", defaultThinkingBudgets)
+	if defaults, _ := oaichat.BuildThinkingBudgets(nil); *defaults != (oaichat.ThinkingBudgets{1024, 1024, 2048, 4096, 8192, 16384}) {
+		t.Errorf("defaults changed: %v", *defaults)
 	}
 	for cfg, want := range map[string]map[string]int{
 		`thinking_budgets: "huge" is not one of`:                                   {"huge": 4096},
 		`thinking_budgets: medium is 1023; it must be between 1024 and 2147479551`: {"medium": 1023},
 		`thinking_budgets: high is 0`:                                              {"high": 0},
-		`thinking_budgets: max is 2147479552`:                                      {"max": math.MaxInt32 - budgetHeadroom + 1},
+		`thinking_budgets: max is 2147479552`:                                      {"max": math.MaxInt32 - oaichat.BudgetHeadroom + 1},
 	} {
 		_, err := NewFromConfig(Config{Region: "us-east-1", ThinkingBudgets: want})
 		if err == nil || !strings.Contains(err.Error(), cfg) {
@@ -431,18 +432,18 @@ func TestNewFromConfigCacheAndOutput(t *testing.T) {
 		alias  string
 		mode   cacheMode
 		output outputPath
-		points []injectionPoint
+		points []oaichat.CheckedPoint
 	}{
-		{"claude", cacheStrict, outputNative, []injectionPoint{
-			{location: pointMessageRole, role: "system"},
-			{location: pointMessageIndex, index: -1, ttl: "1h"},
-			{location: pointToolConfig},
+		{"claude", cacheStrict, outputNative, []oaichat.CheckedPoint{
+			{Location: oaichat.PointMessageRole, Role: "system"},
+			{Location: oaichat.PointMessageIndex, Index: -1, TTL: "1h"},
+			{Location: oaichat.PointToolConfig},
 		}},
 		// Soft mode: the tools point is left out and the ttl removed.
-		{"nova", cacheSoft, outputTool, []injectionPoint{
-			{location: pointMessageRole, role: "developer"},
-			{location: pointMessageIndex, index: 2},
-			{location: pointMessageRole, role: "assistant"},
+		{"nova", cacheSoft, outputTool, []oaichat.CheckedPoint{
+			{Location: oaichat.PointMessageRole, Role: "developer"},
+			{Location: oaichat.PointMessageIndex, Index: 2},
+			{Location: oaichat.PointMessageRole, Role: "assistant"},
 		}},
 		{"nova-native", cacheStrict, outputNative, nil},
 		{"claude-tool", cacheStrict, outputTool, nil},
@@ -457,7 +458,7 @@ func TestNewFromConfigCacheAndOutput(t *testing.T) {
 		if m.cacheMode != tt.mode || m.output != tt.output {
 			t.Errorf("%s: cacheMode %v, output %v; want %v, %v", tt.alias, m.cacheMode, m.output, tt.mode, tt.output)
 		}
-		var got []injectionPoint
+		var got []oaichat.CheckedPoint
 		if m.points != nil {
 			got = *m.points
 		}

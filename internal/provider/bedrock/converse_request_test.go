@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"net/http"
 	"os"
@@ -19,6 +18,7 @@ import (
 
 	"github.com/temikus/butter/internal/provider"
 	"github.com/temikus/butter/internal/provider/bedrock/bedrocktest"
+	"github.com/temikus/butter/internal/provider/oaichat"
 )
 
 const converseOK = `{"output":{"message":{"role":"assistant","content":[{"text":"hi"}]}},"stopReason":"end_turn","usage":{"inputTokens":1,"outputTokens":1,"totalTokens":2},"metrics":{"latencyMs":1}}`
@@ -408,23 +408,6 @@ func TestRawDocumentsUTF8(t *testing.T) {
 func strconvQuote(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
-}
-
-func TestDecodeErrorNilAllocs(t *testing.T) {
-	if n := testing.AllocsPerRun(100, func() { _ = decodeError("k", nil) }); n != 0 {
-		t.Errorf("decodeError(nil) allocs = %v, want 0", n)
-	}
-}
-
-// A truncated value is io.EOF under encoding/json v1 and
-// io.ErrUnexpectedEOF under v2; both are a malformed body.
-func TestDecodeErrorTruncated(t *testing.T) {
-	for _, in := range []error{io.EOF, io.ErrUnexpectedEOF} {
-		var pe *provider.ProviderError
-		if err := decodeError("model", in); !errors.As(err, &pe) || !strings.Contains(pe.Message, "invalid request body") {
-			t.Errorf("decodeError(%v) = %v, want invalid request body", in, err)
-		}
-	}
 }
 
 // testModelCfg resolves alias "m" from mc, in us-east-1, with no upstream.
@@ -1049,7 +1032,7 @@ func TestThinkingBudgetsConfigured(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertDocument(t, cr, `{"thinking":{"type":"enabled","budget_tokens":3000}}`)
-	if got := *cr.InferenceConfig.MaxTokens; got != 3000+budgetHeadroom {
+	if got := *cr.InferenceConfig.MaxTokens; got != 3000+oaichat.BudgetHeadroom {
 		t.Errorf("maxTokens = %d", got)
 	}
 	adaptive, _ := p.resolveModel("new")
@@ -1062,7 +1045,7 @@ func TestThinkingBudgetsConfigured(t *testing.T) {
 
 // The largest accepted budget plus headroom is exactly MaxInt32.
 func TestThinkingBudgetLargest(t *testing.T) {
-	p, err := NewFromConfig(Config{Region: "us-east-1", ThinkingBudgets: map[string]int{"max": math.MaxInt32 - budgetHeadroom},
+	p, err := NewFromConfig(Config{Region: "us-east-1", ThinkingBudgets: map[string]int{"max": math.MaxInt32 - oaichat.BudgetHeadroom},
 		Models: map[string]ModelConfig{"old": {ID: oldClaudeID}}})
 	if err != nil {
 		t.Fatal(err)
@@ -1164,54 +1147,8 @@ func TestBenchToolsUnmarked(t *testing.T) {
 	}
 }
 
-func TestStrictSchema(t *testing.T) {
-	cases := []struct{ name, in, want string }{
-		{"nested properties",
-			`{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"object","properties":{"c":{"type":"integer"}}}}}`,
-			`{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"object","properties":{"c":{"type":"integer"}},"additionalProperties":false}},"additionalProperties":false}`},
-		{"items schema",
-			`{"type":"array","items":{"type":"object","properties":{"x":{"type":"string"}}}}`,
-			`{"type":"array","items":{"type":"object","properties":{"x":{"type":"string"}},"additionalProperties":false}}`},
-		{"items array not walked",
-			`{"type":"array","items":[{"type":"object"}]}`,
-			`{"type":"array","items":[{"type":"object"}]}`},
-		{"defs and definitions",
-			`{"$defs":{"A":{"type":"object"}},"definitions":{"B":{"type":"object"}},"type":"object","properties":{"a":{"$ref":"#/$defs/A"}}}`,
-			`{"$defs":{"A":{"type":"object","additionalProperties":false}},"definitions":{"B":{"type":"object","additionalProperties":false}},"type":"object","properties":{"a":{"$ref":"#/$defs/A"}},"additionalProperties":false}`},
-		{"anyOf allOf oneOf",
-			`{"anyOf":[{"type":"object"},{"type":"null"}],"allOf":[{"type":"object","additionalProperties":true}],"oneOf":[{"type":["object","null"]}]}`,
-			`{"anyOf":[{"type":"object","additionalProperties":false},{"type":"null"}],"allOf":[{"type":"object","additionalProperties":true}],"oneOf":[{"type":["object","null"],"additionalProperties":false}]}`},
-		{"type array without object", `{"type":["string","null"]}`, `{"type":["string","null"]}`},
-		{"existing false", `{"type":"object","additionalProperties":false}`, `{"type":"object","additionalProperties":false}`},
-		{"existing true", `{"type":"object","additionalProperties":true}`, `{"type":"object","additionalProperties":true}`},
-		{"existing schema not walked",
-			`{"type":"object","additionalProperties":{"type":"object"}}`,
-			`{"type":"object","additionalProperties":{"type":"object"}}`},
-		{"properties without type", `{"properties":{"a":{"type":"string"}}}`, `{"properties":{"a":{"type":"string"}}}`},
-		{"other keywords not walked",
-			`{"type":"object","patternProperties":{"^x":{"type":"object"}},"not":{"type":"object"},"if":{"type":"object"},"then":{"type":"object"},"else":{"type":"object"},"prefixItems":[{"type":"object"}]}`,
-			`{"type":"object","patternProperties":{"^x":{"type":"object"}},"not":{"type":"object"},"if":{"type":"object"},"then":{"type":"object"},"else":{"type":"object"},"prefixItems":[{"type":"object"}],"additionalProperties":false}`},
-		{"key order kept",
-			`{"properties":{"z":{"type":"string"},"a":{"type":"string"}},"type":"object","required":["z","a"]}`,
-			`{"properties":{"z":{"type":"string"},"a":{"type":"string"}},"type":"object","required":["z","a"],"additionalProperties":false}`},
-		{"strings with brackets",
-			`{"type":"object","description":"a \"}\" brace, [x] {y}","properties":{"q\"}":{"type":"object"}}}`,
-			`{"type":"object","description":"a \"}\" brace, [x] {y}","properties":{"q\"}":{"type":"object","additionalProperties":false}},"additionalProperties":false}`},
-		{"boolean subschema", `{"type":"object","properties":{"a":true}}`, `{"type":"object","properties":{"a":true},"additionalProperties":false}`},
-		{"whitespace", "{ \"type\" : \"object\" ,\n \"properties\" : { } }", `{"type":"object","properties":{},"additionalProperties":false}`},
-		{"empty object", `{}`, `{}`},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got, err := strictSchema([]byte(tc.in))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if string(got) != tc.want {
-				t.Errorf("got  %s\nwant %s", got, tc.want)
-			}
-		})
-	}
+// A schema that is not an object is a 400.
+func TestStrictSchemaNotObject(t *testing.T) {
 	for _, in := range []string{`[1]`, `"s"`, `true`, `3`} {
 		_, err := buildConverseRequest(body(`"response_format":{"type":"json_schema","json_schema":{"schema":`+in+`}}`), testModel(t, claudeID))
 		var pe *provider.ProviderError
@@ -1219,23 +1156,6 @@ func TestStrictSchema(t *testing.T) {
 			t.Errorf("schema %s: err = %v, want 400", in, err)
 		}
 	}
-}
-
-// FuzzStrictSchema checks that the byte walk never panics and always
-// returns valid JSON.
-func FuzzStrictSchema(f *testing.F) {
-	for _, s := range []string{`{}`, `{"type":"object","properties":{"a":{"type":"object"}}}`, `{"anyOf":[{"type":["object"]}],"items":{"type":"object"}}`, `{"a":"\\\"}{","properties":{"\"":true}}`} {
-		f.Add([]byte(s))
-	}
-	f.Fuzz(func(t *testing.T, in []byte) {
-		out, err := strictSchema(in)
-		if err != nil {
-			return
-		}
-		if !json.Valid(out) {
-			t.Fatalf("invalid output %s for %s", out, in)
-		}
-	})
 }
 
 var benchSchema = []byte(`{"model":"m","messages":[{"role":"user","content":"Extract the order."}],` +

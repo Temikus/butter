@@ -18,6 +18,7 @@ import (
 
 	"github.com/temikus/butter/internal/provider"
 	"github.com/temikus/butter/internal/provider/bedrock/bedrocktest"
+	"github.com/temikus/butter/internal/provider/oaichat"
 )
 
 // Fixtures in testdata/stream-* follow the Bedrock API Reference:
@@ -360,7 +361,7 @@ func BenchmarkConverseStreamChunk(b *testing.B) {
 	events["output_tool"] = events["tool_args"]
 	for _, name := range []string{"content", "reasoning", "tool_args", "output_tool"} {
 		b.Run(name, func(b *testing.B) {
-			s := &chatStream{head: streamHead("chatcmpl-0123456789", "claude"), reasoningBlock: -1, outputToolBlock: -1}
+			s := &chatStream{head: oaichat.StreamHead("chatcmpl-0123456789", "claude"), reasoningBlock: -1, outputToolBlock: -1}
 			if name == "output_tool" {
 				s.outputToolBlock = 0
 			} else {
