@@ -718,7 +718,7 @@ The Messages API requires `max_tokens`. Butter sends:
 
 1. The client's `max_completion_tokens`, else its `max_tokens`, unchanged. Butter never lowers or replaces a client value. A value above the model's limit gets the upstream's 400.
 2. Else the alias's `default_max_tokens`, else the provider's.
-3. Else the model's maximum output, read from the Claude version in `id`: 128000 for 4.6 and later; 64000 for 4.0 to 4.5, but 32000 for Opus 4 and Opus 4.1; 4096 for older Claude or an `id` with no readable version. A listed alias in the last case with no `default_max_tokens` logs one warning at startup.
+3. Else a default read from the Claude version in `id`. From Claude 4 it is the model's maximum output: 128000 for 4.6 and later; 64000 for 4.0 to 4.5, but 32000 for Opus 4 and Opus 4.1. Older Claude, or an `id` with no readable version, gets 4096. A listed alias in the last case with no `default_max_tokens` logs one warning at startup.
 
 With a thinking budget on Claude older than 4.6, from `reasoning_effort` or a client `thinking` object with `budget_tokens`, and no client value, Butter sends the larger of that default and the budget plus 4096. With a client value, the budget fits it as on Bedrock.
 

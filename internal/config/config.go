@@ -170,7 +170,7 @@ type ProviderConfig struct {
 	// Claude older than 4.6.
 	ThinkingBudgets map[string]int `yaml:"thinking_budgets,omitempty"`
 	// Vertex only: max_tokens for Claude chat when the client sends none.
-	// An alias value wins; with neither, the model's maximum output.
+	// An alias value wins; with neither, oaichat.ClaudeMaxOutput.
 	DefaultMaxTokens *int `yaml:"default_max_tokens,omitempty"`
 
 	// Old Bedrock alias key names, parsed only to reject them here.
