@@ -39,7 +39,7 @@ type Config struct {
 	AllowUnlistedModels bool
 	// Claude chat. ThinkingBudgets sets budget_tokens per reasoning_effort
 	// level for Claude older than 4.6. DefaultMaxTokens is max_tokens when
-	// the client sends none; nil means the model's maximum output.
+	// the client sends none; nil means oaichat.ClaudeMaxOutput(id).
 	ThinkingBudgets  map[string]int
 	DefaultMaxTokens *int
 	// Logger defaults to slog.Default().
