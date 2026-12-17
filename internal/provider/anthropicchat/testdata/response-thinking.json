@@ -1,0 +1,34 @@
+{
+  "id": "msg_test_01",
+  "type": "message",
+  "role": "assistant",
+  "model": "claude-sonnet-4-6",
+  "content": [
+    {
+      "type": "thinking",
+      "thinking": "First, add.",
+      "signature": "sig-test-1"
+    },
+    {
+      "type": "redacted_thinking",
+      "data": "c2VjcmV0"
+    },
+    {
+      "type": "thinking",
+      "thinking": " Then check.",
+      "signature": "sig-test-2"
+    },
+    {
+      "type": "text",
+      "text": "4"
+    }
+  ],
+  "stop_reason": "end_turn",
+  "stop_sequence": null,
+  "usage": {
+    "input_tokens": 28,
+    "cache_creation_input_tokens": 1600,
+    "cache_read_input_tokens": 1898,
+    "output_tokens": 253
+  }
+}

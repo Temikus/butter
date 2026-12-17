@@ -1,8 +1,8 @@
 // Package anthropicchat translates OpenAI chat completions to and from the
 // Anthropic Messages API, for a provider that serves Claude only in that
-// format. oaichat parses the OpenAI side, so it accepts and refuses the
-// requests the other translating providers do. It takes plain values,
-// never config or provider types.
+// format. oaichat parses and writes the OpenAI side, so it accepts and
+// refuses the requests the other translating providers do. It takes plain
+// values, never config or provider types.
 package anthropicchat
 
 import (
