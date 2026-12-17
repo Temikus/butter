@@ -13,13 +13,6 @@ import (
 	"github.com/temikus/butter/internal/provider/oaichat"
 )
 
-// claudeChatCacheRules: Claude caches system, messages and tools, with a
-// ttl, so no injection point is dropped.
-var claudeChatCacheRules = oaichat.CacheRules{
-	Family: "claude",
-	Sites:  oaichat.CacheSitesOf(oaichat.CacheSystem, oaichat.CacheMessages, oaichat.CacheTools, oaichat.CacheTTL),
-}
-
 // claudeChat serves OpenAI chat for a Claude alias: the body is translated
 // to the Messages API, sent to rawPredict, and the reply translated back.
 func (p *Provider) claudeChat(ctx context.Context, req *provider.ChatRequest, m *model) (*provider.ChatResponse, error) {
@@ -114,7 +107,7 @@ func (p *Provider) claudeChatOptions(alias, id string, mc ModelConfig, drop []st
 		return nil, fmt.Errorf(`forced_tool_choice %q is not one of "native", "auto"`, mc.ForcedToolChoice)
 	}
 	if mc.CacheControlInjectionPoints != nil {
-		points, err := oaichat.BuildPoints(claudeChatCacheRules, mc.CacheControlInjectionPoints, func(msg string) {
+		points, err := oaichat.BuildPoints(anthropicchat.CacheRules, mc.CacheControlInjectionPoints, func(msg string) {
 			p.logger.Warn(fmt.Sprintf("provider %q model %q: %s", p.name, alias, msg))
 		})
 		if err != nil {

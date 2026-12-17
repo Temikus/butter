@@ -579,7 +579,7 @@ func TestCacheMarkers(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			opts := testOptions(adaptiveID, tc.drop...)
 			if tc.points != nil {
-				pts, err := oaichat.BuildPoints(requestCacheRules, tc.points, func(msg string) { t.Errorf("warning: %s", msg) })
+				pts, err := oaichat.BuildPoints(CacheRules, tc.points, func(msg string) { t.Errorf("warning: %s", msg) })
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -602,7 +602,7 @@ func TestRequestInjectionPoints(t *testing.T) {
 		}
 		return []byte(`{` + conv + `,"cache_control_injection_points":` + points + `}`)
 	}
-	alias, err := oaichat.BuildPoints(requestCacheRules, []oaichat.InjectionPoint{{Location: "message", Role: "system"}}, nil)
+	alias, err := oaichat.BuildPoints(CacheRules, []oaichat.InjectionPoint{{Location: "message", Role: "system"}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -649,7 +649,7 @@ func TestRequestInjectionPoints(t *testing.T) {
 func TestBodyNotModified(t *testing.T) {
 	in := append([]byte(nil), benchTools...)
 	opts := testOptions(adaptiveID)
-	pts, err := oaichat.BuildPoints(requestCacheRules, []oaichat.InjectionPoint{{Location: "message", Index: idx(-1)}}, nil)
+	pts, err := oaichat.BuildPoints(CacheRules, []oaichat.InjectionPoint{{Location: "message", Index: idx(-1)}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -719,7 +719,7 @@ func TestBenchBodies(t *testing.T) {
 	if bytes.Contains(benchToolsUnmarked, []byte("cache_control")) || !json.Valid(benchToolsUnmarked) {
 		t.Fatalf("benchToolsUnmarked: %s", benchToolsUnmarked)
 	}
-	pts, err := oaichat.BuildPoints(requestCacheRules, benchThreePoints, nil)
+	pts, err := oaichat.BuildPoints(CacheRules, benchThreePoints, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -740,7 +740,7 @@ var benchThreePoints = []oaichat.InjectionPoint{
 // BenchmarkBuildMessagesRequest runs Bedrock's BenchmarkBuildConverseRequest
 // cases, plus a 1 MiB image.
 func BenchmarkBuildMessagesRequest(b *testing.B) {
-	three, err := oaichat.BuildPoints(requestCacheRules, benchThreePoints, nil)
+	three, err := oaichat.BuildPoints(CacheRules, benchThreePoints, nil)
 	if err != nil {
 		b.Fatal(err)
 	}

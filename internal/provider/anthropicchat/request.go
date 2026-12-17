@@ -43,8 +43,10 @@ type RequestOptions struct {
 	DefaultMaxTokens int32
 }
 
-// requestCacheRules: Claude caches system, messages and tools, with a ttl.
-var requestCacheRules = oaichat.CacheRules{
+// CacheRules is where Claude caches: system, messages and tools, with a
+// ttl. A provider checks its alias injection points against it, as
+// BuildRequest checks body points. Do not modify it.
+var CacheRules = oaichat.CacheRules{
 	Family: "claude",
 	Sites:  oaichat.CacheSitesOf(oaichat.CacheSystem, oaichat.CacheMessages, oaichat.CacheTools, oaichat.CacheTTL),
 }
@@ -61,7 +63,7 @@ func BuildRequest(body []byte, opts *RequestOptions, stream bool) (out []byte, i
 	w := requestWriter{dropCache: slices.Contains(opts.DropParams, "cache_control")}
 	points := opts.InjectionPoints
 	if bodyPoints != nil {
-		if points, err = oaichat.BodyPoints(requestCacheRules, bodyPoints); err != nil {
+		if points, err = oaichat.BodyPoints(CacheRules, bodyPoints); err != nil {
 			return nil, false, err
 		}
 	}
