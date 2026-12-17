@@ -2,10 +2,10 @@ package oaichat
 
 import "strings"
 
-// ClaudeMaxOutput is the maximum output of a Claude model, read from its
-// ID by version: 128000 from 4.6; 64000 from 4.0, except 32000 for Opus 4
-// and 4.1; 4096 for older or unreadable IDs. It is the max_tokens default
-// when the client sends none.
+// ClaudeMaxOutput is the default max_tokens for a Claude model when the
+// client sends none, read from its ID by version. From 4.0 it is the
+// model's maximum output: 128000 from 4.6; 64000 from 4.0, except 32000
+// for Opus 4 and 4.1. Older or unreadable IDs get 4096.
 func ClaudeMaxOutput(id string) int32 {
 	switch {
 	case ClaudeAtLeast(id, 4, 6):
