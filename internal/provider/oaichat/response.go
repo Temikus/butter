@@ -95,6 +95,17 @@ func (r *Reply) AddRedactedThinking(data []byte) {
 	r.blocks = append(r.blocks, `"}`...)
 }
 
+// AddRedactedThinkingText adds a redacted reasoning block whose data is
+// already text, such as Anthropic's: it goes out as is.
+func (r *Reply) AddRedactedThinkingText(data string) {
+	if len(r.blocks) > 0 {
+		r.blocks = append(r.blocks, ',')
+	}
+	r.blocks = append(r.blocks, `{"type":"redacted_thinking","data":`...)
+	r.blocks = AppendJSONString(r.blocks, data)
+	r.blocks = append(r.blocks, '}')
+}
+
 // HasOutput reports whether the output tool was called.
 func (r *Reply) HasOutput() bool { return r.hasOutput }
 

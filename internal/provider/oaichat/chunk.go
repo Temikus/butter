@@ -94,6 +94,17 @@ func RedactedThinkingChunk(head []byte, i int, data []byte) []byte {
 	return endChoice(append(b, `"}]}`...), "")
 }
 
+// RedactedThinkingTextChunk sends redacted reasoning block i whose data
+// is already text, such as Anthropic's: it goes out as is.
+func RedactedThinkingTextChunk(head []byte, i int, data string) []byte {
+	b := beginChunk(head, 96+len(data))
+	b = append(b, `{"reasoning_content":"","thinking_blocks":[{"type":"redacted_thinking","index":`...)
+	b = strconv.AppendInt(b, int64(i), 10)
+	b = append(b, `,"data":`...)
+	b = AppendJSONString(b, data)
+	return endChoice(append(b, "}]}"...), "")
+}
+
 // FinishChunk ends the choice with an empty delta and reason.
 func FinishChunk(head []byte, reason string) []byte {
 	b := beginChunk(head, 0)
