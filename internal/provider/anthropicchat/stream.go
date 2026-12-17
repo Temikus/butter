@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"sync"
 
 	"github.com/temikus/butter/internal/provider"
 	"github.com/temikus/butter/internal/provider/oaichat"
@@ -28,7 +29,7 @@ func NewStream(ctx context.Context, body io.ReadCloser, model string, includeUsa
 		reasoningBlock:  -1,
 		outputToolBlock: -1,
 	}
-	s.stopClose = context.AfterFunc(ctx, func() { _ = body.Close() })
+	s.stopClose = context.AfterFunc(ctx, func() { _ = s.closeBody() })
 	return s
 }
 
@@ -39,6 +40,8 @@ type chatStream struct {
 	ctx          context.Context
 	body         io.ReadCloser
 	stopClose    func() bool
+	closeOnce    sync.Once // the body closes once: from ctx, Next or Close
+	closeErr     error
 	sse          *sseReader
 	model        string
 	head         []byte // from oaichat.StreamHead, made at message_start
@@ -137,7 +140,12 @@ func (s *chatStream) Next() ([]byte, error) {
 
 func (s *chatStream) Close() error {
 	s.stopClose()
-	return s.body.Close()
+	return s.closeBody()
+}
+
+func (s *chatStream) closeBody() error {
+	s.closeOnce.Do(func() { s.closeErr = s.body.Close() })
+	return s.closeErr
 }
 
 func streamReadError(err error) error {
@@ -152,6 +160,9 @@ func streamReadError(err error) error {
 func (s *chatStream) event(name, data []byte) ([]byte, error) {
 	s.ev = streamEvent{}
 	if err := json.Unmarshal(data, &s.ev); err != nil {
+		if streamUnknown(name, data, err) {
+			return nil, nil
+		}
 		return nil, &provider.ProviderError{
 			StatusCode: http.StatusBadGateway,
 			Message:    "stream event does not parse: " + err.Error(),
@@ -213,6 +224,40 @@ func (s *chatStream) messageStop() []byte {
 	}
 	reason := oaichat.OutputToolFinish(respFinish(s.stopReason), s.outputToolSeen, len(s.tools) > 0)
 	return oaichat.FinishChunk(head, reason)
+}
+
+// streamUnknown reports whether an event that failed to decode is one
+// butter does not translate: an unknown event, or a content_block_start or
+// content_block_delta of an unknown type. Those send nothing; a known one
+// that does not decode is an error. It runs only after a failed decode.
+func streamUnknown(name, data []byte, err error) bool {
+	var p struct {
+		Type         respKind `json:"type"`
+		ContentBlock struct {
+			Type respKind `json:"type"`
+		} `json:"content_block"`
+		Delta struct {
+			Type respKind `json:"type"`
+		} `json:"delta"`
+	}
+	var se *json.SyntaxError
+	if !errors.As(err, &se) {
+		// A type error leaves the other fields decoded.
+		_ = json.Unmarshal(data, &p)
+	}
+	kind := p.Type
+	if kind == respKindUnknown {
+		kind = respKindOf(name)
+	}
+	switch kind {
+	case respKindUnknown:
+		return true
+	case respKindContentBlockStart:
+		return p.ContentBlock.Type == respKindUnknown && se == nil
+	case respKindContentBlockDelta:
+		return p.Delta.Type == respKindUnknown && se == nil
+	}
+	return false
 }
 
 // headOrNew returns the chunk head; a stream with no message_start gets

@@ -15,7 +15,7 @@ import (
 // chat.completion body for alias model. Tool inputs keep their bytes.
 func TranslateResponse(body []byte, model string) ([]byte, error) {
 	var m respMessage
-	if err := json.Unmarshal(body, &m); err != nil {
+	if err := json.Unmarshal(body, &m); err != nil && !respDecodeSkipping(body, &m) {
 		return nil, &provider.ProviderError{
 			StatusCode: http.StatusBadGateway,
 			Message:    "upstream message does not parse: " + err.Error(),
@@ -26,6 +26,32 @@ func TranslateResponse(body []byte, model string) ([]byte, error) {
 		respAddBlock(&r, &m.Content[i])
 	}
 	return oaichat.Completion(respCompletionID(m.ID), model, &r, respFinish(m.StopReason), m.Usage.usage()), nil
+}
+
+// respDecodeSkipping decodes body block by block, leaving out unknown
+// blocks that do not decode. It runs only after a failed decode, and
+// reports false when a known part does not decode.
+func respDecodeSkipping(body []byte, m *respMessage) bool {
+	var raw struct {
+		respMessage
+		Content []json.RawMessage `json:"content"`
+	}
+	if json.Unmarshal(body, &raw) != nil {
+		return false
+	}
+	*m = raw.respMessage
+	m.Content = make([]respBlock, 0, len(raw.Content))
+	for _, rb := range raw.Content {
+		var b respBlock
+		if err := json.Unmarshal(rb, &b); err != nil {
+			if b.Type == respKindUnknown {
+				continue // a type error leaves the type decoded
+			}
+			return false
+		}
+		m.Content = append(m.Content, b)
+	}
+	return true
 }
 
 type respMessage struct {

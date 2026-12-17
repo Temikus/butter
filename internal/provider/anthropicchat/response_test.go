@@ -263,3 +263,23 @@ func BenchmarkTranslateMessagesResponse(b *testing.B) {
 		})
 	}
 }
+
+// An unknown block whose fields do not fit the known ones is left out like
+// any unknown block. A known block that does not decode is still a 502.
+func TestTranslateResponseUnknownBlockThatDoesNotDecode(t *testing.T) {
+	msg, _, _ := respMessageOf(t, respTranslate(t, []byte(`{"id":"m","content":[`+
+		`{"type":"brand_new_block","text":{"a":1},"input":"x","signature":7},`+
+		`{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`)))
+	respJSONEqual(t, "message", msg, `{"role":"assistant","content":"ok"}`)
+
+	for _, body := range []string{
+		`{"id":"m","content":[{"type":"text","text":5}],"stop_reason":"end_turn","usage":{}}`,
+		`{"id":"m","content":[{"type":"brand_new_block","text":{}}],"stop_reason":"end_turn","usage":3}`,
+	} {
+		_, err := TranslateResponse([]byte(body), "claude")
+		var pe *provider.ProviderError
+		if !errors.As(err, &pe) || pe.StatusCode != http.StatusBadGateway {
+			t.Errorf("%s: err = %v, want 502 ProviderError", body, err)
+		}
+	}
+}

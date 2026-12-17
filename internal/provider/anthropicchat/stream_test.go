@@ -346,7 +346,7 @@ func TestStreamCutBody(t *testing.T) {
 		"mid-event":       sseStart("") + "event: content_block_delta\ndata: {\"type\":\"content_bl",
 		"between events":  sseStart("") + sseMsgDelta(`"end_turn"`, ""),
 		"empty body":      "",
-		"bad event JSON":  sseStart("") + "data: {\"type\":\n\n",
+		"bad event JSON":  sseStart("") + "event: content_block_delta\ndata: {\"type\":\n\n",
 		"bad usage count": sseStart("") + sseMsgDelta(`"end_turn"`, `{"output_tokens":"7"}`),
 	} {
 		st, _ := streamOpen(t, context.Background(), sse, true)
@@ -461,5 +461,67 @@ func BenchmarkMessagesStreamChunk(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// An unknown event, block or delta whose fields do not fit the known ones
+// sends nothing and the stream goes on, like any unknown event.
+func TestStreamUnknownEventsThatDoNotDecode(t *testing.T) {
+	for name, ev := range map[string]string{
+		"string delta":               sseEv("brand_new_event", `{"type":"brand_new_event","delta":"x"}`),
+		"string index":               sseEv("brand_new_event", `{"type":"brand_new_event","index":"a"}`),
+		"number usage":               sseEv("brand_new_event", `{"type":"brand_new_event","usage":3}`),
+		"string message":             sseEv("brand_new_event", `{"type":"brand_new_event","message":"x"}`),
+		"non-JSON data":              sseEv("brand_new_event", `not json`),
+		"no type, unknown name":      "event: brand_new_event\ndata: {\"usage\":3}\n\n",
+		"unknown block, object text": sseBlockStart("0", `{"type":"brand_new_block","text":{"a":1}}`),
+		"unknown delta, array text":  sseBlockDelta("0", `{"type":"brand_new_delta","text":[1]}`),
+	} {
+		t.Run(name, func(t *testing.T) {
+			streamCheck(t, streamRun(t, sseStart("")+ev+
+				sseBlockDelta("1", `{"type":"text_delta","text":"ok"}`)+
+				sseMsgDelta(`"end_turn"`, "")+sseStop, false),
+				chunkRole, chunkText("ok"), chunkFinish("stop"))
+		})
+	}
+}
+
+// A known event, block or delta that does not decode is still a 502.
+func TestStreamKnownEventsThatDoNotDecode(t *testing.T) {
+	for name, ev := range map[string]string{
+		"non-JSON content_block_delta":       "event: content_block_delta\ndata: not json\n\n",
+		"number text in text_delta":          sseBlockDelta("0", `{"type":"text_delta","text":5}`),
+		"object text in text block":          sseBlockStart("0", `{"type":"text","text":{"a":1}}`),
+		"number usage in message_delta":      sseEv("message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":3}`),
+		"string index in content_block_stop": sseEv("content_block_stop", `{"type":"content_block_stop","index":"a"}`),
+	} {
+		st, _ := streamOpen(t, context.Background(), sseStart("")+ev+sseMsgDelta(`"end_turn"`, "")+sseStop, false)
+		_, err := streamReadAll(t, st)
+		var pe *provider.ProviderError
+		if !errors.As(err, &pe) || pe.StatusCode != http.StatusBadGateway || !strings.Contains(pe.Message, "does not parse") {
+			t.Errorf("%s: end = %v, want a 502 that the event does not parse", name, err)
+		}
+	}
+}
+
+// The body closes once, however many of the context, Next and Close try.
+func TestStreamClosesBodyOnce(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	body := &streamBody{Reader: strings.NewReader(string(respFixture(t, "stream-text.sse")))}
+	st := NewStream(ctx, body, "claude", false)
+	cancel()
+	for deadline := time.Now().Add(5 * time.Second); body.closes.Load() == 0; {
+		if time.Now().After(deadline) {
+			t.Fatal("done context did not close the body")
+		}
+		runtime.Gosched()
+	}
+	if _, err := st.Next(); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Next = %v, want context.Canceled", err)
+	}
+	_ = st.Close()
+	_ = st.Close()
+	if n := body.closes.Load(); n != 1 {
+		t.Errorf("body closed %d times, want 1", n)
 	}
 }
