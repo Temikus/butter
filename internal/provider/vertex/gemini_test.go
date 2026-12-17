@@ -435,6 +435,9 @@ func TestChatAnthropicModelSkipsCompatEndpoint(t *testing.T) {
 	if _, err := p.ChatCompletion(context.Background(), chatReq("claude", `{"messages":[{"role":"user","content":"Hi"}]}`)); err != nil {
 		t.Fatalf("ChatCompletion: %v", err)
 	}
+	if n := up.calls(); n != 1 {
+		t.Fatalf("upstream called %d times, want 1", n)
+	}
 	r, _ := up.last(t)
 	if !strings.HasSuffix(r.URL.Path, "/publishers/anthropic/models/claude-sonnet-4-6:rawPredict") {
 		t.Errorf("path = %s, want rawPredict", r.URL.Path)
