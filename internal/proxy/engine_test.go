@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1277,16 +1278,19 @@ func TestReloadPairsProviderWithKeys(t *testing.T) {
 					t.Errorf("dispatch: %v", err)
 					return
 				}
+				runtime.Gosched()
 			}
 		}()
 	}
 
+	// Yield on both sides so that with one P the workers run between reloads.
 	for i := range 2000 {
 		if i%2 == 0 {
 			engine.Reload(cfgB, regB)
 		} else {
 			engine.Reload(cfgA, regA)
 		}
+		runtime.Gosched()
 	}
 	stop.Store(true)
 	for range workers {
