@@ -206,11 +206,26 @@ func TestWatcherStopWaitsForInFlightOnChange(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timeout: onChange was not called")
 	}
-	// Release only after Stop has had time to return early, as the old code did.
-	time.AfterFunc(50*time.Millisecond, func() { close(release) })
-	w.Stop()
-	if !finished.Load() {
+	stopped := make(chan struct{})
+	go func() {
+		w.Stop()
+		close(stopped)
+	}()
+	// Stop must still be waiting: onChange has not been released.
+	select {
+	case <-stopped:
+		close(release)
 		t.Fatal("Stop returned while onChange was still running")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timeout: Stop did not return after onChange finished")
+	}
+	if !finished.Load() {
+		t.Fatal("Stop returned before onChange finished")
 	}
 }
 
