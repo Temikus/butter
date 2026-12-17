@@ -530,6 +530,20 @@ func vertexFixture(t testing.TB, name string) []byte {
 	return b
 }
 
+// anthropicChatTestdata holds the Anthropic Messages bodies and streams the
+// Claude chat translator's unit tests use; the Vertex mock serves them too.
+const anthropicChatTestdata = "../../internal/provider/anthropicchat/testdata"
+
+// anthropicChatFixture reads one of those bodies.
+func anthropicChatFixture(t testing.TB, name string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(anthropicChatTestdata, name))
+	if err != nil {
+		t.Fatalf("reading anthropicchat fixture: %v", err)
+	}
+	return b
+}
+
 var (
 	vertexKeyOnce sync.Once
 	vertexKeyPEM  []byte

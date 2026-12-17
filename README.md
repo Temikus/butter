@@ -28,7 +28,7 @@ Your App ──▶ Butter ──▶ OpenAI / Anthropic / Bedrock / Gemini / Groq
 - OpenAI-compatible API — `/v1/chat/completions` (streaming & non-streaming), `/v1/embeddings`, `/v1/models`
 - Anthropic Messages API — `POST /v1/messages` (streaming & non-streaming), with failover across Anthropic-native providers
 - **12 providers**: OpenAI, Anthropic, AWS Bedrock, Azure OpenAI, Gemini, Google Cloud Vertex AI, OpenRouter, Groq, Mistral, Together.ai, Fireworks, Perplexity — shared `openaicompat` base for OpenAI-compatible APIs; `AnthropicNativeHandler` interface for Anthropic-format providers (Anthropic, Bedrock, Vertex AI)
-- Anthropic, Gemini & Bedrock Converse format translation (OpenAI requests automatically converted to/from native formats)
+- Anthropic, Gemini, Bedrock Converse & Vertex Claude format translation (OpenAI requests automatically converted to/from native formats)
 - Multi-provider routing with model-specific provider lists and priority/round-robin strategies
 - Weighted random key selection with per-key model allowlists
 - Multi-provider failover with configurable retry-on status codes and exponential backoff
@@ -320,7 +320,7 @@ routing:
 | `max_attempts` | provider | AWS SDK attempts per call. The SDK default is 3. |
 | `model_map` | provider | Anthropic model name to Bedrock model ID, for `/v1/messages` only. |
 
-An alias value replaces the provider value; lists are not merged, and an empty list on an alias clears the provider's list. On a bedrock entry, `safety_settings`, `safety_settings_mode`, `project`, `credentials_env` and `credentials_file` fail startup. On any other entry, `cache_control_mode`, `timeout`, `max_attempts` and `thinking_budgets` fail startup, and a vertex alias rejects the Bedrock-only alias keys.
+An alias value replaces the provider value; lists are not merged, and an empty list on an alias clears the provider's list. On a bedrock entry, `safety_settings`, `safety_settings_mode`, `project`, `credentials_env`, `credentials_file` and `default_max_tokens` fail startup. On any other entry, `cache_control_mode`, `timeout` and `max_attempts` fail startup, and so do `thinking_budgets` and `default_max_tokens` except on a vertex entry. A vertex alias takes the Claude chat keys (see [Claude chat](#claude-chat)) and rejects `inference_profile` and `cache_control_mode`.
 
 ### Bedrock aliases and regions
 
@@ -494,7 +494,8 @@ App-key usage records `prompt_tokens` and output tokens (`completion_tokens`, wh
 
 - AWS errors keep Bedrock's HTTP status and message, so `retry_on` and failover work as for other providers. The message keeps the AWS SDK's prefix, such as `operation error Bedrock Runtime: Converse, https response error StatusCode: 400, RequestID: ...`.
 - A call that fails after Bedrock's 200 reply gives a 504 on a timeout and a 502 on a bad reply, so `retry_on: [502, 504]` covers them.
-- A Bedrock error in the middle of a stream ends the stream without `[DONE]`. Chunks already sent stay sent, and there is no failover.
+- An exception event in a chat stream before any content (anything but the role chunk) is the request's error, with the status AWS gives that exception: 429 throttling, 424 model stream error, 500, 503 or 400. So `retry_on` and failover apply, and the client sees nothing of that attempt.
+- Any other error in the middle of a stream, after the first chat content or in a `/v1/messages` stream, ends the stream (a chat stream without `[DONE]`). Chunks already sent stay sent, and there is no failover.
 - Bedrock calls use Butter's shared HTTP client (HTTP/1.1, one connection per concurrent call, up to 1024 idle connections per host). `server.write_timeout` is its idle timeout: it bounds connect, TLS and the wait for each read from Bedrock, not the length of a stream. The provider's `timeout` replaces it for Bedrock.
 - The AWS SDK makes up to `max_attempts` attempts per call (default 3), and each attempt can wait out the timeout, plus the SDK's backoff between attempts. In our live test, `timeout: 50ms` with `max_attempts: 2` gave the 504 after about 1.9 s. Butter's failover then repeats the whole call for each `retry_on` retry, so the counts multiply: `max_attempts: 3` with 2 attempts in Butter can make 6 calls. Set `max_attempts: 1` to leave retries to Butter.
 - AWS SDK log lines go to Butter's log with `provider=<name>` and `source=aws-sdk`: SDK warnings at WARN, the rest at DEBUG.
@@ -543,6 +544,7 @@ A provider entry with `type: vertex` is one Google Cloud project and one service
 | Butter endpoint | Vertex API |
 |---|---|
 | `POST /v1/chat/completions` (Gemini, streaming and not) | OpenAI-compatible `endpoints/openapi/chat/completions` |
+| `POST /v1/chat/completions` (Claude, streaming and not; see [Claude chat](#claude-chat)) | `publishers/anthropic/models/{id}:rawPredict` and `:streamRawPredict` |
 | `POST /v1/messages` (Claude, streaming and not) | `publishers/anthropic/models/{id}:rawPredict` and `:streamRawPredict` |
 | `POST /v1/embeddings` | `publishers/google/models/{id}:predict` |
 | `/native/{provider}/*` | any path under `/v1/projects/{project}/locations/{region}` of the provider's default region |
@@ -599,9 +601,12 @@ routing:
 | `safety_settings_mode` | provider, alias | `default` or `enforce`. See [Safety settings](#safety-settings). |
 | `drop_params` | provider, alias | Top-level request fields removed before the call. Embeddings read only `input`, `dimensions` and `encoding_format`, so there only the last two can be dropped. `encoding_format: base64` returns base64 float32 vectors, as OpenAI does; dropping `encoding_format` returns floats instead. |
 | `allow_unlisted_models` | provider | Serve model names not under `models`, with the provider-level settings. Off by default. For an unlisted Claude name, a trailing `-YYYYMMDD` becomes `@YYYYMMDD`. |
+| `default_max_tokens` | provider, alias | Claude chat: `max_tokens` when the client sends none. See [Claude chat `max_tokens`](#claude-chat-max_tokens). |
+| `thinking_budgets` | provider | Claude chat: `budget_tokens` per `reasoning_effort` level for Claude older than 4.6, as in [Bedrock reasoning](#bedrock-reasoning). |
+| `structured_output`, `forced_tool_choice`, `cache_control_injection_points`, `request_injection_points` | alias | Claude chat, as on Bedrock. See [Claude chat](#claude-chat). |
 | `base_url` | provider | Replaces the scheme and host of every Vertex URL. For tests against a mock. |
 
-An alias value replaces the provider value; lists are not merged, and an empty list on an alias clears the provider's list. `keys`, `model_map` and `credential_mode: passthrough` on a vertex entry fail startup.
+An alias value replaces the provider value; lists are not merged, and an empty list on an alias clears the provider's list. `keys`, `model_map` and `credential_mode: passthrough` on a vertex entry fail startup. So do `inference_profile`, `cache_control_mode`, `timeout` and `max_attempts`, and a Claude chat key on an alias whose publisher is not `anthropic`. `default_max_tokens` on the provider is allowed beside Gemini aliases and does not apply to them.
 
 ### Aliases and cost isolation
 
@@ -611,7 +616,7 @@ A vertex provider serves only its listed aliases. Unless `allow_unlisted_models`
 
 Cost isolation comes from the route: an alias routes to one team's project, so its spend lands there. Scope each consumer's app key to its aliases with `allowed_models`. Keep `allowed_providers` out of consumer keys, so provider names stay internal and can change. A second project in a route is billed whenever failover reaches it, so list only projects that may carry that team's spend.
 
-Chat and Claude responses carry Google's `model` value, not the alias, because the body is relayed as bytes. Embeddings responses are translated and carry the alias. Metrics and the cache key use the alias. `/v1/models` lists an alias only when it has a route under `routing.models`.
+Gemini chat and `/v1/messages` responses carry the upstream's `model` value, not the alias, because the body is relayed as bytes. Claude chat and embeddings responses are translated and carry the alias. Metrics and the cache key use the alias. `/v1/models` lists an alias only when it has a route under `routing.models`.
 
 Gemini's `completion_tokens` leaves out reasoning tokens. The body keeps Google's numbers, and app-key usage adds the reasoning tokens to output: see [App-key usage](#app-key-usage).
 
@@ -649,9 +654,77 @@ Any other value fails startup, and so does `enforce` with no `safety_settings` f
 
 A blocked reply has `finish_reason: "content_filter"`. Google omits the message on that choice, so Butter adds `"message": {"role": "assistant", "content": null}`, or `"delta": {}` in a stream. In a stream, text sent before the block has already reached the client.
 
-### Not supported yet
+### Claude chat
 
-- Claude on `/v1/chat/completions`: a Claude alias returns 400 there. Use `/v1/messages`.
+A Claude alias (an `id` whose publisher is `anthropic`) serves `POST /v1/chat/completions`, streaming and not. Butter translates the OpenAI body to an Anthropic Messages body, sends it to `:rawPredict` or `:streamRawPredict`, and translates the reply and each stream event back. This path is a translation, not a byte relay. `/v1/messages` on Vertex is not changed.
+
+Claude chat on Vertex follows Anthropic's documented Messages API and has not yet been checked against a live project. If Vertex differs, three alias keys work around it: `structured_output: tool` if the native schema is refused, `drop_params` for a parameter Vertex refuses (such as `reasoning_effort` or `cache_control`), and `default_max_tokens` if the default is refused.
+
+For Claude, this path accepts and refuses the same requests as Bedrock chat, and gives the same response and chunk shapes. This matters for failover: Butter moves a request to the next provider after any error that is not in `retry_on`, a 400 included, so a request only one provider accepted would always run on that one. The Bedrock sections apply as written:
+
+- [Chat requests](#bedrock-chat-requests): parameter classes, `drop_params`, roles, base64 images only, tools and tool history.
+- [Structured output](#bedrock-structured-output): native on Claude 4.5 and later, the `butter_structured_output` tool before. The native path sends the schema in `output_config.format`, without its `name` and `description`, because that field has no place for them.
+- [Reasoning](#bedrock-reasoning), with `thinking_budgets` on the vertex provider.
+- [Prompt caching](#bedrock-prompt-caching): markers, `ttl`, injection points and `request_injection_points`. There is no `cache_control_mode`: Claude caches at every site, so both modes would act the same.
+- [Usage](#bedrock-usage), from Anthropic's `input_tokens`, `cache_read_input_tokens` and `cache_creation_input_tokens`. App-key usage is recorded, streaming and not.
+- [Stream errors](#bedrock-errors-timeouts-and-retries): an `error` event before any content is the request's error, with its error type's status (529 for `overloaded_error`, 429 for `rate_limit_error`), so `retry_on` and failover apply. After the first content it ends the stream without `[DONE]`, and there is no failover.
+
+Differences from Bedrock that a client can see:
+
+- `max_tokens` when the client sends none: Butter sends a default (see [Claude chat `max_tokens`](#claude-chat-max_tokens)). Bedrock sends nothing and AWS applies its own default, so the same request can give a longer answer from Vertex.
+- `id` is `chatcmpl-` plus Anthropic's message ID. `model` is the alias on both.
+- Redacted reasoning `data` is Anthropic's string as sent, and Bedrock's is base64 of Bedrock's bytes. We have not checked that the two match.
+- An upstream 4xx or 5xx keeps its status. The message is the upstream's `error.message`, after `vertex provider "<name>": `. A `/v1/messages` client still gets the raw Anthropic body.
+
+An unlisted Claude name under `allow_unlisted_models` gets chat too, with the provider's `drop_params`, `thinking_budgets` and `default_max_tokens`, and no injection points. For which locations serve which Claude models, see [Regions](#regions).
+
+One alias on Bedrock and Vertex, with Vertex first:
+
+```yaml
+providers:
+  bedrock:
+    region: us-east-1
+    max_attempts: 1
+    models:
+      claude-haiku:
+        id: us.anthropic.claude-haiku-4-5-20251001-v1:0
+        cache_control_injection_points:
+          - {location: message, role: system}
+  vertex-team-a:
+    type: vertex
+    project: my-project-a
+    credentials_env: VERTEX_SA_TEAM_A
+    region: us-east5
+    models:
+      claude-haiku:
+        id: claude-haiku-4-5@20251001
+        default_max_tokens: 16000         # cap answers when the client sends no max_tokens
+        cache_control_injection_points:   # same points on every leg of the route
+          - {location: message, role: system}
+
+routing:
+  models:
+    claude-haiku:
+      providers: [vertex-team-a, bedrock]
+      strategy: priority
+  failover:
+    enabled: true
+    retry_on: [429, 500, 502, 503, 504]
+```
+
+### Claude chat `max_tokens`
+
+The Messages API requires `max_tokens`. Butter sends:
+
+1. The client's `max_completion_tokens`, else its `max_tokens`, unchanged. Butter never lowers or replaces a client value. A value above the model's limit gets the upstream's 400.
+2. Else the alias's `default_max_tokens`, else the provider's.
+3. Else a default read from the Claude version in `id`. From Claude 4 it is the model's maximum output: 128000 for 4.6 and later; 64000 for 4.0 to 4.5, but 32000 for Opus 4 and Opus 4.1. Older Claude, or an `id` with no readable version, gets 4096. A listed alias in the last case with no `default_max_tokens` logs one warning at startup.
+
+With a thinking budget on Claude older than 4.6, from `reasoning_effort` or a client `thinking` object with `budget_tokens`, and no client value, Butter sends the larger of that default and the budget plus 4096. With a client value, the budget fits it as on Bedrock.
+
+- Cost: a request with no `max_tokens` can run to the model's maximum, as the same request would on an OpenAI model. Set `default_max_tokens` to cap it.
+- A long answer that is not streamed sends nothing until it is done, and `server.write_timeout` ends an upstream call that is silent for that long. Stream long answers, or raise the timeout.
+- On Claude older than 4.5 (Opus 4, Opus 4.1, Sonnet 4), the prompt plus `max_tokens` must fit the context window. A prompt near the window then gets a 400 that a smaller value would avoid, and with failover that 400 moves the request to the next provider. Set a lower `default_max_tokens` on those aliases. Anthropic documents that Claude 4.5 and later accept the sum above the window and stop with `finish_reason: length`; we have not checked this on Vertex.
 
 ## Development
 
@@ -706,6 +779,8 @@ butter/
 │       ├── provider.go          Provider interface & types
 │       ├── registry.go          Thread-safe provider registry
 │       ├── openaicompat/        Reusable base for OpenAI-compatible APIs
+│       ├── oaichat/             Shared OpenAI chat request parse and response writers for translating providers
+│       ├── anthropicchat/       OpenAI chat to and from the Anthropic Messages API (Vertex Claude chat)
 │       ├── openai/              OpenAI provider
 │       ├── anthropic/           Anthropic provider (format translation)
 │       ├── azureopenai/         Azure OpenAI provider (api-key auth, deployment URLs)

@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"github.com/temikus/butter/internal/provider"
+	"github.com/temikus/butter/internal/provider/anthropicchat"
+	"github.com/temikus/butter/internal/provider/oaichat"
 )
 
 // Values of safety_settings_mode.
@@ -31,6 +33,16 @@ type ModelConfig struct {
 	SafetySettings     json.RawMessage // JSON array, passed to Google as is
 	SafetySettingsMode string
 	DropParams         []string
+
+	// Claude chat; set on another publisher they are a startup error.
+	// StructuredOutput is "native" or "tool"; empty means tool for Claude
+	// older than 4.5. ForcedToolChoice is "native" (default) or "auto".
+	// DefaultMaxTokens replaces Config.DefaultMaxTokens.
+	StructuredOutput            string
+	ForcedToolChoice            string
+	CacheControlInjectionPoints []oaichat.InjectionPoint
+	RequestInjectionPoints      bool
+	DefaultMaxTokens            *int
 }
 
 // model is a resolved alias. Listed models are built once in New and shared;
@@ -44,6 +56,9 @@ type model struct {
 	safetyMode string          // SafetyModeDefault or SafetyModeEnforce
 	dropParams []string
 	unlisted   bool // resolved under allow_unlisted_models; id is the client's name
+	// chat is set for a listed Claude alias; an unlisted name builds its
+	// own per request.
+	chat *anthropicchat.RequestOptions
 	// pre is set by precompute; nil means compute per request. A pointer,
 	// so the per-request copy for an unlisted name stays small.
 	pre *modelBytes
@@ -167,6 +182,12 @@ func (p *Provider) buildModels(cfg Config) error {
 	if err := checkSafetyMode(defaults.safety, defaults.safetyMode, cfg.AllowUnlistedModels); err != nil {
 		return fmt.Errorf("provider: %w", err)
 	}
+	if p.budgets, err = oaichat.BuildThinkingBudgets(cfg.ThinkingBudgets); err != nil {
+		return fmt.Errorf("provider: %w", err)
+	}
+	if p.defaultMaxTokens, err = maxTokensValue(cfg.DefaultMaxTokens); err != nil {
+		return fmt.Errorf("provider: %w", err)
+	}
 	defaults.precompute()
 	p.unlistedDefaults = defaults
 
@@ -213,6 +234,18 @@ func (p *Provider) buildModel(alias string, mc ModelConfig, defaults model) (*mo
 	}
 	if err := checkSafetyMode(m.safety, m.safetyMode, true); err != nil {
 		return nil, err
+	}
+	if pub != "anthropic" {
+		if key := claudeOnlyKey(mc); key != "" {
+			return nil, fmt.Errorf("%q applies to anthropic models only, and this alias is publisher %q", key, pub)
+		}
+	} else {
+		chat, err := p.claudeChatOptions(alias, id, mc, m.dropParams)
+		if err != nil {
+			return nil, err
+		}
+		m.chat = chat
+		p.warnUnreadableMaxTokens(alias, id, mc)
 	}
 	m.precompute()
 	return &m, nil

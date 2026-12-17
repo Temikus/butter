@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"slices"
 
@@ -13,10 +12,18 @@ import (
 
 var _ provider.Provider = (*Provider)(nil)
 
-// ChatCompletion sends OpenAI-format chat to the alias's location through
-// Vertex's OpenAI-compatible endpoint.
+// ChatCompletion sends OpenAI-format chat to the alias's location: Claude
+// through claudeChat, every other publisher through Vertex's
+// OpenAI-compatible endpoint.
 func (p *Provider) ChatCompletion(ctx context.Context, req *provider.ChatRequest) (*provider.ChatResponse, error) {
-	m, out, err := p.prepareChat(req)
+	m, err := p.resolveModel(req.Model)
+	if err != nil {
+		return nil, err
+	}
+	if m.publisher == "anthropic" {
+		return p.claudeChat(ctx, req, m)
+	}
+	out, err := p.prepareChat(req, m)
 	if err != nil {
 		return nil, err
 	}
@@ -28,10 +35,18 @@ func (p *Provider) ChatCompletion(ctx context.Context, req *provider.ChatRequest
 	return resp, nil
 }
 
-// ChatCompletionStream is ChatCompletion for SSE. Chunks relay as returned
-// by openaicompat; only a blocked chunk is rewritten.
+// ChatCompletionStream is ChatCompletion for SSE. Chunks from the
+// OpenAI-compatible endpoint relay as returned by openaicompat; only a
+// blocked chunk is rewritten.
 func (p *Provider) ChatCompletionStream(ctx context.Context, req *provider.ChatRequest) (provider.Stream, error) {
-	m, out, err := p.prepareChat(req)
+	m, err := p.resolveModel(req.Model)
+	if err != nil {
+		return nil, err
+	}
+	if m.publisher == "anthropic" {
+		return p.claudeChatStream(ctx, req, m)
+	}
+	out, err := p.prepareChat(req, m)
 	if err != nil {
 		return nil, err
 	}
@@ -42,32 +57,22 @@ func (p *Provider) ChatCompletionStream(ctx context.Context, req *provider.ChatR
 	return blockPatchStream{s}, nil
 }
 
-// prepareChat resolves the alias and returns a copy of req with the
-// rewritten body and the OAuth token. req itself is not changed: the engine
-// reuses it across failover attempts.
-func (p *Provider) prepareChat(req *provider.ChatRequest) (*model, *provider.ChatRequest, error) {
-	m, err := p.resolveModel(req.Model)
-	if err != nil {
-		return nil, nil, err
-	}
-	if m.publisher == "anthropic" {
-		return nil, nil, &provider.ProviderError{
-			StatusCode: http.StatusBadRequest,
-			Message:    fmt.Sprintf("vertex provider %q: model %q is a Claude model; send it to /v1/messages", p.name, req.Model),
-		}
-	}
+// prepareChat returns a copy of req with the rewritten body and the OAuth
+// token. req itself is not changed: the engine reuses it across failover
+// attempts.
+func (p *Provider) prepareChat(req *provider.ChatRequest, m *model) (*provider.ChatRequest, error) {
 	body, err := rewriteChatBody(req.RawBody, m)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	tok, err := p.tokens.token()
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	out := *req
 	out.RawBody = body
 	out.APIKey = tok.raw
-	return m, &out, nil
+	return &out, nil
 }
 
 // rewriteChatBody sets model to "{publisher}/{id}", removes the alias's

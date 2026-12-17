@@ -12,9 +12,12 @@ import (
 
 var _ provider.AnthropicNativeHandler = (*Provider)(nil)
 
-// claudeVersion is the anthropic_version Vertex requires in the body.
-// Shared by every request; do not modify it.
-var claudeVersion = json.RawMessage(`"vertex-2023-10-16"`)
+// anthropicVersion is the anthropic_version Vertex requires in the body.
+const anthropicVersion = "vertex-2023-10-16"
+
+// claudeVersion is anthropicVersion as a JSON value. Shared by every
+// request; do not modify it.
+var claudeVersion = json.RawMessage(`"` + anthropicVersion + `"`)
 
 // HandleAnthropicNative sends an Anthropic Messages request to Claude on
 // Vertex (rawPredict, or streamRawPredict when stream is true). The
@@ -25,17 +28,24 @@ func (p *Provider) HandleAnthropicNative(ctx context.Context, body []byte, heade
 	if err != nil {
 		return nil, err
 	}
+	return p.sendClaude(ctx, url, out, headers.Values("Anthropic-Beta"))
+}
+
+// sendClaude posts a Messages body to a Claude predict URL with the
+// provider's token and the anthropic-beta values in beta. A non-2xx answer
+// is a ProviderError with its status; a 2xx body is returned open.
+func (p *Provider) sendClaude(ctx context.Context, url string, body []byte, beta []string) (*http.Response, error) {
 	tok, err := p.tokens.token()
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(out))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("vertex provider %q: building request: %w", p.name, err)
 	}
 	req.Header.Set("Authorization", tok.header)
 	req.Header.Set("Content-Type", "application/json")
-	for _, v := range headers.Values("Anthropic-Beta") {
+	for _, v := range beta {
 		req.Header.Add("Anthropic-Beta", v)
 	}
 

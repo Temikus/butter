@@ -51,7 +51,19 @@ func loadEvents(t testing.TB, name string) []bedrocktest.StreamEvent {
 // wraps the result with newConverseStream.
 func openStream(t testing.TB, ctx context.Context, includeUsage bool, events ...bedrocktest.StreamEvent) provider.Stream {
 	t.Helper()
-	s := bedrocktest.New(t, func(bedrocktest.Call) bedrocktest.Reply { return bedrocktest.Stream(events...) })
+	st, err := openStreamReply(t, ctx, includeUsage, bedrocktest.Stream(events...))
+	if err != nil {
+		t.Fatalf("newConverseStream: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return st
+}
+
+// openStreamReply is openStream for any reply; it returns
+// newConverseStream's result.
+func openStreamReply(t testing.TB, ctx context.Context, includeUsage bool, rep bedrocktest.Reply) (provider.Stream, error) {
+	t.Helper()
+	s := bedrocktest.New(t, func(bedrocktest.Call) bedrocktest.Reply { return rep })
 	p, err := NewFromConfig(Config{AWS: s.AWSConfig("us-east-1"), Models: map[string]ModelConfig{
 		"claude": {ID: "us.anthropic.claude-sonnet-5-5"},
 	}})
@@ -66,12 +78,7 @@ func openStream(t testing.TB, ctx context.Context, includeUsage bool, events ...
 	if err != nil {
 		t.Fatalf("converseStream: %v", err)
 	}
-	st, err := newConverseStream(ctx, out, m, includeUsage)
-	if err != nil {
-		t.Fatalf("newConverseStream: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
-	return st
+	return newConverseStream(ctx, out, m, includeUsage)
 }
 
 func TestNewConverseStreamNoEventStream(t *testing.T) {
@@ -307,8 +314,88 @@ func TestConverseStreamMidStreamError(t *testing.T) {
 	chunks, err := readStream(t, st)
 	checkChunks(t, chunks, roleChunk, delta(`{"content":"par"}`))
 	var pe *provider.ProviderError
-	if !errors.As(err, &pe) || !strings.Contains(pe.Message, "slow down") {
-		t.Fatalf("end = %v, want ProviderError with the upstream message", err)
+	if !errors.As(err, &pe) || pe.StatusCode != http.StatusTooManyRequests || !strings.Contains(pe.Message, "slow down") {
+		t.Fatalf("end = %v, want ProviderError 429 with the upstream message", err)
+	}
+}
+
+// An exception before any content is newConverseStream's error, with the
+// status the API Reference gives it (ConverseStreamOutput), so the engine
+// can fail over.
+func TestConverseStreamErrorBeforeContent(t *testing.T) {
+	start := bedrocktest.Event("messageStart", `{"role":"assistant"}`)
+	for typ, status := range map[string]int{
+		"throttlingException":         http.StatusTooManyRequests,
+		"modelStreamErrorException":   http.StatusFailedDependency,
+		"internalServerException":     http.StatusInternalServerError,
+		"serviceUnavailableException": http.StatusServiceUnavailable,
+		"validationException":         http.StatusBadRequest,
+	} {
+		for name, events := range map[string][]bedrocktest.StreamEvent{
+			"first":              {bedrocktest.Exception(typ, "no luck")},
+			"after messageStart": {start, bedrocktest.Exception(typ, "no luck")},
+			"after empty text": {start, bedrocktest.Event("contentBlockDelta", `{"contentBlockIndex":0,"delta":{"text":""}}`),
+				bedrocktest.Exception(typ, "no luck")},
+		} {
+			st, err := openStreamReply(t, context.Background(), true, bedrocktest.Stream(events...))
+			var pe *provider.ProviderError
+			if st != nil || !errors.As(err, &pe) || pe.StatusCode != status || !strings.Contains(pe.Message, "no luck") {
+				t.Errorf("%s %s: newConverseStream = %v, %v; want nil, ProviderError %d", typ, name, st, err, status)
+			}
+		}
+	}
+}
+
+// A stream that ends before any content still gives its role chunk and
+// io.EOF, as before.
+func TestConverseStreamEndsBeforeContent(t *testing.T) {
+	st := openStream(t, context.Background(), true, bedrocktest.Event("messageStart", `{"role":"assistant"}`))
+	chunks, err := readStream(t, st)
+	if err != io.EOF {
+		t.Fatalf("end = %v, want io.EOF", err)
+	}
+	checkChunks(t, chunks, roleChunk)
+}
+
+// A done context while newConverseStream reads ahead closes the SDK
+// stream and returns the context error.
+func TestConverseStreamDoneContextBeforeContent(t *testing.T) {
+	s := bedrocktest.New(t, func(bedrocktest.Call) bedrocktest.Reply {
+		rep := bedrocktest.Stream(bedrocktest.Event("messageStart", `{"role":"assistant"}`))
+		rep.Stall = true
+		return rep
+	})
+	p, err := NewFromConfig(Config{AWS: s.AWSConfig("us-east-1"), Models: map[string]ModelConfig{
+		"claude": {ID: "us.anthropic.claude-sonnet-5-5"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := p.resolveModel("claude")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	out, err := converseStream(ctx, m, testRequest)
+	if err != nil {
+		t.Fatalf("converseStream: %v", err)
+	}
+	cancel()
+	st, err := newConverseStream(ctx, out, m, false)
+	if st != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("newConverseStream = %v, %v; want nil, context.Canceled", st, err)
+	}
+	closed := make(chan struct{})
+	go func() {
+		for range out.GetStream().Events() {
+		}
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("SDK event channel still open")
 	}
 }
 

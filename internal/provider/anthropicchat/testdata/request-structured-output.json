@@ -1,0 +1,85 @@
+{
+  "alias": {
+    "id": "claude-sonnet-4-6"
+  },
+  "openai": {
+    "model": "m",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Pick a colour."
+      }
+    ],
+    "response_format": {
+      "type": "json_schema",
+      "json_schema": {
+        "name": "colour",
+        "description": "A colour",
+        "strict": true,
+        "schema": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "shade": {
+              "type": "object",
+              "properties": {
+                "hex": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "additionalProperties": false
+        }
+      }
+    }
+  },
+  "stream": false,
+  "include_usage": false,
+  "messages": {
+    "anthropic_version": "vertex-2023-10-16",
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Pick a colour."
+          }
+        ]
+      }
+    ],
+    "output_config": {
+      "format": {
+        "type": "json_schema",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "shade": {
+              "type": "object",
+              "properties": {
+                "hex": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    "max_tokens": 128000
+  }
+}

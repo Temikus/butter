@@ -530,6 +530,47 @@ providers:
 	}
 }
 
+// The Claude chat keys parse on a Vertex provider and alias; an absent
+// default_max_tokens stays nil, so 0 can be told apart from unset.
+func TestVertexClaudeChatFields(t *testing.T) {
+	path := writeTestConfig(t, `
+providers:
+  vx:
+    type: vertex
+    thinking_budgets: {low: 2000}
+    default_max_tokens: 8000
+    models:
+      sonnet:
+        id: claude-sonnet-4-6
+        default_max_tokens: 0
+        structured_output: tool
+        forced_tool_choice: native
+        request_injection_points: true
+        cache_control_injection_points:
+          - {location: message, role: system}
+      plain: {id: claude-haiku-4-5@20251001}
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	v := cfg.Providers["vx"]
+	if v.DefaultMaxTokens == nil || *v.DefaultMaxTokens != 8000 || v.ThinkingBudgets["low"] != 2000 {
+		t.Errorf("provider fields: default_max_tokens %v, thinking_budgets %v", v.DefaultMaxTokens, v.ThinkingBudgets)
+	}
+	s := v.Models["sonnet"]
+	if s.DefaultMaxTokens == nil || *s.DefaultMaxTokens != 0 {
+		t.Errorf("alias default_max_tokens = %v, want 0 kept as set", s.DefaultMaxTokens)
+	}
+	if s.StructuredOutput != "tool" || s.ForcedToolChoice != "native" || !s.RequestInjectionPoints ||
+		len(s.CacheControlInjectionPoints) != 1 {
+		t.Errorf("alias fields not parsed: %+v", s)
+	}
+	if p := v.Models["plain"].DefaultMaxTokens; p != nil {
+		t.Errorf("absent default_max_tokens = %v, want nil", *p)
+	}
+}
+
 func TestNonVertexProviderUnchanged(t *testing.T) {
 	path := writeTestConfig(t, `
 providers:

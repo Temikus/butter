@@ -425,22 +425,22 @@ func TestPatchIgnoresContentFilterInsideStrings(t *testing.T) {
 	}
 }
 
-func TestChatAnthropicModelRefused(t *testing.T) {
-	up := newChatUpstream(t, http.StatusOK, "application/json", fixture(t, "gemini-stop.json"))
+// A Claude alias goes to rawPredict, never to the OpenAI-compatible
+// endpoint, which does not serve Claude.
+func TestChatAnthropicModelSkipsCompatEndpoint(t *testing.T) {
+	up := newChatUpstream(t, http.StatusOK, "application/json", fixture(t, "claude-message.json"))
 	p := geminiProvider(t, up, map[string]ModelConfig{
 		"claude": {ID: "claude-sonnet-4-6"},
 	})
-	_, err := p.ChatCompletion(context.Background(), chatReq("claude", `{}`))
-	var pe *provider.ProviderError
-	if !errors.As(err, &pe) || pe.StatusCode != http.StatusBadRequest || !strings.Contains(pe.Message, "/v1/messages") {
-		t.Errorf("ChatCompletion err = %v, want ProviderError 400 naming /v1/messages", err)
+	if _, err := p.ChatCompletion(context.Background(), chatReq("claude", `{"messages":[{"role":"user","content":"Hi"}]}`)); err != nil {
+		t.Fatalf("ChatCompletion: %v", err)
 	}
-	_, err = p.ChatCompletionStream(context.Background(), chatReq("claude", `{"stream":true}`))
-	if !errors.As(err, &pe) || pe.StatusCode != http.StatusBadRequest {
-		t.Errorf("ChatCompletionStream err = %v, want ProviderError 400", err)
+	if n := up.calls(); n != 1 {
+		t.Fatalf("upstream called %d times, want 1", n)
 	}
-	if n := up.calls(); n != 0 {
-		t.Errorf("upstream called %d times", n)
+	r, _ := up.last(t)
+	if !strings.HasSuffix(r.URL.Path, "/publishers/anthropic/models/claude-sonnet-4-6:rawPredict") {
+		t.Errorf("path = %s, want rawPredict", r.URL.Path)
 	}
 }
 

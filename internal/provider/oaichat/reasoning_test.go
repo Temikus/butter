@@ -1,7 +1,9 @@
 package oaichat
 
 import (
+	"encoding/json"
 	"math"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -124,5 +126,54 @@ func TestFitThinkingBudget(t *testing.T) {
 		if err != nil || fitted != tc.fitted || maxTokens != tc.maxTokens {
 			t.Errorf("%s: = %d, %d, %v; want %d, %d", tc.extra, fitted, maxTokens, err, tc.fitted, tc.maxTokens)
 		}
+	}
+}
+
+// TestClaudeReasoning walks the Claude reasoning table: adaptive (4.6 and
+// later) and budget (older).
+func TestClaudeReasoning(t *testing.T) {
+	adaptive := map[string]any{"type": "adaptive", "display": "summarized"}
+	budget := func(n int32) map[string]any { return map[string]any{"type": "enabled", "budget_tokens": n} }
+	cases := []struct {
+		adaptive bool
+		extra    string
+		want     ClaudeThinking
+	}{
+		{true, `"reasoning_effort":"high"`, ClaudeThinking{Thinking: adaptive, Effort: "high"}},
+		{true, `"reasoning_effort":"minimal"`, ClaudeThinking{Thinking: adaptive, Effort: "low"}},
+		{true, `"reasoning_effort":"none"`, ClaudeThinking{Thinking: map[string]any{"type": "disabled"}}},
+		{true, `"thinking":{"type":"enabled","budget_tokens":2048},"reasoning_effort":"high"`, ClaudeThinking{Thinking: adaptive, Effort: "high"}},
+		{true, `"thinking":{"type":"enabled","budget_tokens":2048,"display":"omitted"}`,
+			ClaudeThinking{Thinking: map[string]any{"type": "adaptive", "display": "omitted"}}},
+		{true, `"thinking":{"type":"adaptive"}`, ClaudeThinking{Thinking: map[string]any{"type": "adaptive"}}},
+		{false, `"reasoning_effort":"none"`, ClaudeThinking{}},
+		{false, `"reasoning_effort":"medium"`, ClaudeThinking{Thinking: budget(2048), MaxTokens: 2048 + BudgetHeadroom}},
+		{false, `"reasoning_effort":"high","max_tokens":3000`, ClaudeThinking{Thinking: budget(2999)}},
+		{false, `"reasoning_effort":"high","max_tokens":9000`, ClaudeThinking{Thinking: budget(4096)}},
+		{false, `"reasoning_effort":"high","thinking":{"type":"enabled","budget_tokens":2000}`,
+			ClaudeThinking{Thinking: map[string]any{"type": "enabled", "budget_tokens": json.Number("2000")}}},
+	}
+	for _, tc := range cases {
+		req, err := parse(t, tc.extra)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := req.ClaudeReasoning(tc.adaptive, nil)
+		if err != nil {
+			t.Errorf("%v %s: %v", tc.adaptive, tc.extra, err)
+			continue
+		}
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%v %s: = %#v, want %#v", tc.adaptive, tc.extra, got, tc.want)
+		}
+	}
+	req, _ := parse(t, `"reasoning_effort":"low","max_tokens":1024`)
+	_, err := req.ClaudeReasoning(false, nil)
+	assertBadRequest(t, err, "max_tokens 1024 leaves no room")
+	// A configured table is read.
+	budgets, _ := BuildThinkingBudgets(map[string]int{"medium": 3000})
+	req, _ = parse(t, `"reasoning_effort":"medium"`)
+	if got, _ := req.ClaudeReasoning(false, budgets); !reflect.DeepEqual(got.Thinking, budget(3000)) {
+		t.Errorf("configured budget: %#v", got.Thinking)
 	}
 }

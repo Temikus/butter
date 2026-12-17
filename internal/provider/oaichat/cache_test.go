@@ -190,3 +190,15 @@ func TestStripCacheControl(t *testing.T) {
 		t.Errorf("markers = %v", got)
 	}
 }
+
+func TestCheckedTTL(t *testing.T) {
+	for _, ttl := range []string{"", "5m", "1h"} {
+		if got, err := (&CacheControl{Type: "ephemeral", TTL: ttl}).CheckedTTL(); got != ttl || err != nil {
+			t.Errorf("ttl %q: = %q, %v", ttl, got, err)
+		}
+	}
+	_, err := (&CacheControl{Type: "persistent"}).CheckedTTL()
+	assertBadRequest(t, err, `cache_control type "persistent" is not supported; use "ephemeral"`)
+	_, err = (&CacheControl{Type: "ephemeral", TTL: "2h"}).CheckedTTL()
+	assertBadRequest(t, err, `cache_control ttl "2h" is not supported; use "5m" or "1h"`)
+}

@@ -41,6 +41,8 @@ func TestChunks(t *testing.T) {
 			choice(`{"reasoning_content":"","thinking_blocks":[{"type":"thinking","index":0,"thinking":"","signature":"s\"g"}]}`, "null")},
 		{"redacted", RedactedThinkingChunk(head, 1, []byte("secret")),
 			choice(`{"reasoning_content":"","thinking_blocks":[{"type":"redacted_thinking","index":1,"data":"c2VjcmV0"}]}`, "null")},
+		{"redacted text", RedactedThinkingTextChunk(head, 2, `c2Vj"cmV0`),
+			choice(`{"reasoning_content":"","thinking_blocks":[{"type":"redacted_thinking","index":2,"data":"c2Vj\"cmV0"}]}`, "null")},
 		{"finish", FinishChunk(head, "tool_calls"), choice(`{}`, `"tool_calls"`)},
 		{"usage", UsageChunk(head, Usage{Input: 2, Output: 3, CacheRead: 1, HasCacheRead: true}),
 			`H,"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":3,"total_tokens":6,"prompt_tokens_details":{"cached_tokens":1},"cache_read_input_tokens":1}}`},
@@ -60,15 +62,16 @@ func TestChunkAllocs(t *testing.T) {
 	head := StreamHead("chatcmpl-0123456789", "claude")
 	frag := "The quick brown fox jumps over the lazy dog, twice."
 	for name, f := range map[string]func() []byte{
-		"role":      func() []byte { return RoleChunk(head) },
-		"content":   func() []byte { return ContentChunk(head, frag) },
-		"toolStart": func() []byte { return ToolStartChunk(head, 0, "tooluse_abc", "get_weather") },
-		"toolArgs":  func() []byte { return ToolArgsChunk(head, 0, `{"city":"Paris","days":2}`) },
-		"thinking":  func() []byte { return ThinkingChunk(head, 0, frag) },
-		"signature": func() []byte { return SignatureChunk(head, 0, "sig-0123456789") },
-		"redacted":  func() []byte { return RedactedThinkingChunk(head, 0, []byte(frag)) },
-		"finish":    func() []byte { return FinishChunk(head, "stop") },
-		"usage":     func() []byte { return UsageChunk(head, Usage{Input: 1000, Output: 1000}) },
+		"role":         func() []byte { return RoleChunk(head) },
+		"content":      func() []byte { return ContentChunk(head, frag) },
+		"toolStart":    func() []byte { return ToolStartChunk(head, 0, "tooluse_abc", "get_weather") },
+		"toolArgs":     func() []byte { return ToolArgsChunk(head, 0, `{"city":"Paris","days":2}`) },
+		"thinking":     func() []byte { return ThinkingChunk(head, 0, frag) },
+		"signature":    func() []byte { return SignatureChunk(head, 0, "sig-0123456789") },
+		"redacted":     func() []byte { return RedactedThinkingChunk(head, 0, []byte(frag)) },
+		"redactedText": func() []byte { return RedactedThinkingTextChunk(head, 0, frag) },
+		"finish":       func() []byte { return FinishChunk(head, "stop") },
+		"usage":        func() []byte { return UsageChunk(head, Usage{Input: 1000, Output: 1000}) },
 	} {
 		if n := testing.AllocsPerRun(100, func() { _ = f() }); n != 1 {
 			t.Errorf("%s: %v allocs, want 1", name, n)

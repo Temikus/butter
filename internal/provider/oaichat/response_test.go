@@ -64,6 +64,11 @@ func TestCompletion(t *testing.T) {
 			r.AddText("4")
 		}, "stop",
 			`"4","reasoning_content":"one. two.","thinking_blocks":[{"type":"thinking","thinking":"one.","signature":"sig"},{"type":"redacted_thinking","data":"c2VjcmV0"},{"type":"thinking","thinking":" two."}]},"finish_reason":"stop"}],`},
+		{"redacted text", func(r *Reply) {
+			r.AddRedactedThinkingText("opaque/\"x\"")
+			r.AddThinking("t", &sig)
+		}, "stop",
+			`"","reasoning_content":"t","thinking_blocks":[{"type":"redacted_thinking","data":"opaque/\"x\""},{"type":"thinking","thinking":"t","signature":"sig"}]},"finish_reason":"stop"}],`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var r Reply

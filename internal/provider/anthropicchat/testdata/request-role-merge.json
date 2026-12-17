@@ -1,0 +1,102 @@
+{
+  "alias": {
+    "id": "claude-sonnet-4-6"
+  },
+  "openai": {
+    "model": "m",
+    "messages": [
+      {
+        "role": "user",
+        "content": "a"
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "b"
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": "c"
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "d"
+          }
+        ]
+      },
+      {
+        "role": "system",
+        "content": "late system"
+      },
+      {
+        "role": "user",
+        "content": "e"
+      }
+    ],
+    "max_tokens": 100,
+    "stop": [
+      "x",
+      "y"
+    ]
+  },
+  "stream": false,
+  "include_usage": false,
+  "messages": {
+    "anthropic_version": "vertex-2023-10-16",
+    "system": [
+      {
+        "type": "text",
+        "text": "late system"
+      }
+    ],
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "a"
+          },
+          {
+            "type": "text",
+            "text": "b"
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "c"
+          },
+          {
+            "type": "text",
+            "text": "d"
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "e"
+          }
+        ]
+      }
+    ],
+    "max_tokens": 100,
+    "stop_sequences": [
+      "x",
+      "y"
+    ]
+  }
+}

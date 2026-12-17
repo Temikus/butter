@@ -1,0 +1,91 @@
+{
+  "alias": {
+    "id": "claude-sonnet-4-6"
+  },
+  "openai": {
+    "model": "m",
+    "reasoning_effort": "high",
+    "thinking": {
+      "type": "enabled",
+      "budget_tokens": 2048
+    },
+    "messages": [
+      {
+        "role": "user",
+        "content": "Why is the sky blue?"
+      },
+      {
+        "role": "assistant",
+        "content": "Rayleigh scattering.",
+        "reasoning_content": "Let me think",
+        "thinking_blocks": [
+          {
+            "type": "thinking",
+            "thinking": "Let me think",
+            "signature": "sig-test-1",
+            "index": 0
+          },
+          {
+            "type": "redacted_thinking",
+            "data": "ZW5jcnlwdGVk"
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": "More detail."
+      }
+    ]
+  },
+  "stream": false,
+  "include_usage": false,
+  "messages": {
+    "anthropic_version": "vertex-2023-10-16",
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Why is the sky blue?"
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "thinking",
+            "thinking": "Let me think",
+            "signature": "sig-test-1"
+          },
+          {
+            "type": "redacted_thinking",
+            "data": "ZW5jcnlwdGVk"
+          },
+          {
+            "type": "text",
+            "text": "Rayleigh scattering."
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "More detail."
+          }
+        ]
+      }
+    ],
+    "thinking": {
+      "type": "adaptive",
+      "display": "summarized"
+    },
+    "output_config": {
+      "effort": "high"
+    },
+    "max_tokens": 128000
+  }
+}
