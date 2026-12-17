@@ -385,30 +385,20 @@ func (b *requestBuilder) toolResult(msg *oaichat.Message) ([]types.ContentBlock,
 // imageBlock decodes a base64 data URI. Converse takes image bytes, not
 // URLs.
 func imageBlock(u *oaichat.ImageURL) (types.ContentBlock, error) {
-	if u == nil {
-		return nil, badRequest("image_url part has no image_url")
-	}
-	rest, ok := strings.CutPrefix(u.URL, "data:")
-	if !ok {
-		return nil, badRequest("remote image URLs are not supported; send the image as a base64 data URI")
-	}
-	meta, data, ok := strings.Cut(rest, ",")
-	mime, isBase64 := strings.CutSuffix(meta, ";base64")
-	if !ok || !isBase64 {
-		return nil, badRequest("image data URI must be base64")
+	mime, data, err := u.DataURI()
+	if err != nil {
+		return nil, prefixed(err)
 	}
 	var format types.ImageFormat
 	switch mime {
 	case "image/png":
 		format = types.ImageFormatPng
-	case "image/jpeg", "image/jpg":
+	case "image/jpeg":
 		format = types.ImageFormatJpeg
 	case "image/gif":
 		format = types.ImageFormatGif
 	case "image/webp":
 		format = types.ImageFormatWebp
-	default:
-		return nil, badRequest(fmt.Sprintf("image type %q is not supported; use png, jpeg, gif or webp", mime))
 	}
 	raw, err := base64.StdEncoding.DecodeString(data)
 	if err != nil {
@@ -428,18 +418,16 @@ func (b *requestBuilder) cachePoint(cc *oaichat.CacheControl, at cacheMarkerAt) 
 	if cc == nil || b.dropCache {
 		return nil, nil
 	}
-	if cc.Type != "ephemeral" {
-		return nil, badRequest(fmt.Sprintf("cache_control type %q is not supported; use \"ephemeral\"", cc.Type))
+	ttl, err := cc.CheckedTTL()
+	if err != nil {
+		return nil, prefixed(err)
 	}
 	cp := &types.CachePointBlock{Type: types.CachePointTypeDefault}
-	switch cc.TTL {
-	case "":
+	switch ttl {
 	case "5m":
 		cp.Ttl = types.CacheTTLFiveMinutes
 	case "1h":
 		cp.Ttl = types.CacheTTLOneHour
-	default:
-		return nil, badRequest(fmt.Sprintf("cache_control ttl %q is not supported; use \"5m\" or \"1h\"", cc.TTL))
 	}
 	f, strict := b.m.family, b.m.cacheMode == cacheStrict
 	if !f.canCache(at.site) {
@@ -678,18 +666,30 @@ func reasoning(cr *converseRequest, m *model, req *oaichat.Request) error {
 	if err := checkReasoning(m.family, req.ReasoningEffort, req.Thinking); err != nil {
 		return err
 	}
-	var key string
-	var value any
 	if m.family == familyNova {
-		key, value = novaReasoning(*req.ReasoningEffort) // checkReasoning: Nova sends no thinking
-	} else {
-		var err error
-		if key, value, err = claudeReasoning(cr, m, req); err != nil {
-			return err
-		}
+		cr.mergeAdditionalField(novaReasoning(*req.ReasoningEffort)) // checkReasoning: Nova sends no thinking
+		return nil
 	}
-	if key != "" {
-		cr.mergeAdditionalField(key, value)
+	t, err := req.ClaudeReasoning(m.adaptive, m.budgets)
+	if err != nil {
+		return prefixed(err)
+	}
+	if t.Effort != "" {
+		cr.outputConfig().Effort = aws.String(t.Effort)
+	}
+	if t.MaxTokens != 0 {
+		if cr.InferenceConfig == nil {
+			cr.InferenceConfig = &types.InferenceConfiguration{}
+		}
+		cr.InferenceConfig.MaxTokens = aws.Int32(t.MaxTokens)
+	}
+	if t.Thinking != nil {
+		// Only a client thinking object holds json.Number values.
+		th := any(t.Thinking)
+		if req.Thinking != nil {
+			th = toDocument(th)
+		}
+		cr.mergeAdditionalField("thinking", th)
 	}
 	return nil
 }
@@ -719,70 +719,6 @@ func novaReasoning(effort string) (string, any) {
 		return "reasoningConfig", map[string]any{"type": "disabled"}
 	}
 	return "reasoningConfig", map[string]any{"type": "enabled", "maxReasoningEffort": oaichat.EffortLevel(effort)}
-}
-
-// claudeReasoning returns the additionalModelRequestFields entry for a
-// Claude alias, or an empty key for none, and sets effort and maxTokens.
-func claudeReasoning(cr *converseRequest, m *model, req *oaichat.Request) (string, any, error) {
-	var e string
-	if req.ReasoningEffort != nil {
-		e = *req.ReasoningEffort
-	}
-	switch {
-	case req.Thinking != nil:
-		if m.adaptive && e != "" {
-			cr.outputConfig().Effort = aws.String(oaichat.EffortLevel(e))
-		}
-		if m.adaptive && req.Thinking["type"] == "enabled" {
-			return "thinking", adaptiveThinking(req.Thinking), nil
-		}
-		return "thinking", toDocument(req.Thinking), nil
-	case e == "none" && m.adaptive:
-		return "thinking", map[string]any{"type": "disabled"}, nil
-	case e == "none":
-		return "", nil, nil // thinking is off by default on older Claude
-	case m.adaptive:
-		cr.outputConfig().Effort = aws.String(oaichat.EffortLevel(e))
-		return "thinking", map[string]any{"type": "adaptive", "display": "summarized"}, nil
-	}
-	budget, err := thinkingBudget(cr, req, m.budgets.Budget(e))
-	if err != nil {
-		return "", nil, err
-	}
-	return "thinking", map[string]any{"type": "enabled", "budget_tokens": budget}, nil
-}
-
-// adaptiveThinking turns an enabled thinking object into adaptive thinking,
-// which Claude 4.6 and later require: the budget is dropped (effort comes
-// from reasoning_effort) and display defaults to summarized.
-func adaptiveThinking(t map[string]any) map[string]any {
-	out := make(map[string]any, len(t)+1)
-	for k, v := range t {
-		if k != "budget_tokens" {
-			out[k] = toDocument(v)
-		}
-	}
-	out["type"] = "adaptive"
-	if _, ok := out["display"]; !ok {
-		out["display"] = "summarized"
-	}
-	return out
-}
-
-// thinkingBudget fits a mapped budget to maxTokens. With no client value,
-// it sets maxTokens to the budget plus headroom.
-func thinkingBudget(cr *converseRequest, req *oaichat.Request, budget int32) (int32, error) {
-	budget, maxTokens, err := req.FitThinkingBudget(budget)
-	if err != nil {
-		return 0, prefixed(err)
-	}
-	if req.MaxTokens == nil && req.MaxCompletionTokens == nil {
-		if cr.InferenceConfig == nil {
-			cr.InferenceConfig = &types.InferenceConfiguration{}
-		}
-		cr.InferenceConfig.MaxTokens = aws.Int32(maxTokens)
-	}
-	return budget, nil
 }
 
 func optional(s string) *string {

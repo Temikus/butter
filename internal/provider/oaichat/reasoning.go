@@ -113,6 +113,73 @@ func (r *Request) FitThinkingBudget(budget int32) (fitted, maxTokens int32, err 
 		name, maxTokens, MinThinkingBudget, budget, name, MinThinkingBudget))
 }
 
+// ClaudeThinking is the reasoning a Claude request sends.
+type ClaudeThinking struct {
+	// Thinking is the thinking object, or nil for none. A client object
+	// keeps its json.Number values.
+	Thinking map[string]any
+	Effort   string // the effort level, or "" for none
+	// MaxTokens is the max tokens a budget needs when the client sent
+	// none, or 0.
+	MaxTokens int32
+}
+
+// ClaudeReasoning maps reasoning_effort and a client thinking object for
+// Claude. adaptive is Claude 4.6 and later: adaptive thinking plus an
+// effort level. Older Claude: a thinking budget from budgets. A client
+// thinking object replaces butter's own; on adaptive Claude an enabled one
+// becomes adaptive. The caller has checked the effort with CheckEffort.
+func (r *Request) ClaudeReasoning(adaptive bool, budgets *ThinkingBudgets) (ClaudeThinking, error) {
+	var e string
+	if r.ReasoningEffort != nil {
+		e = *r.ReasoningEffort
+	}
+	switch {
+	case r.Thinking != nil:
+		var out ClaudeThinking
+		if adaptive && e != "" {
+			out.Effort = EffortLevel(e)
+		}
+		out.Thinking = r.Thinking
+		if adaptive && r.Thinking["type"] == "enabled" {
+			out.Thinking = adaptiveThinking(r.Thinking)
+		}
+		return out, nil
+	case e == "none" && adaptive:
+		return ClaudeThinking{Thinking: map[string]any{"type": "disabled"}}, nil
+	case e == "none":
+		return ClaudeThinking{}, nil // thinking is off by default on older Claude
+	case adaptive:
+		return ClaudeThinking{Thinking: map[string]any{"type": "adaptive", "display": "summarized"}, Effort: EffortLevel(e)}, nil
+	}
+	budget, maxTokens, err := r.FitThinkingBudget(budgets.Budget(e))
+	if err != nil {
+		return ClaudeThinking{}, err
+	}
+	out := ClaudeThinking{Thinking: map[string]any{"type": "enabled", "budget_tokens": budget}}
+	if r.MaxTokens == nil && r.MaxCompletionTokens == nil {
+		out.MaxTokens = maxTokens
+	}
+	return out, nil
+}
+
+// adaptiveThinking turns an enabled thinking object into adaptive thinking,
+// which Claude 4.6 and later require: the budget is dropped (effort comes
+// from reasoning_effort) and display defaults to summarized.
+func adaptiveThinking(t map[string]any) map[string]any {
+	out := make(map[string]any, len(t)+1)
+	for k, v := range t {
+		if k != "budget_tokens" {
+			out[k] = v
+		}
+	}
+	out["type"] = "adaptive"
+	if _, ok := out["display"]; !ok {
+		out["display"] = "summarized"
+	}
+	return out
+}
+
 // ClaudeAtLeast reports whether a Claude model ID names Claude major.minor
 // or later. It reads Bedrock IDs ("us.anthropic.claude-sonnet-4-5-...")
 // and bare Vertex IDs ("claude-haiku-4-5@20251001"). An ID it cannot read

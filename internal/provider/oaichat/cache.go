@@ -13,6 +13,18 @@ type CacheControl struct {
 	TTL  string `json:"ttl"`  // "", "5m" or "1h"
 }
 
+// CheckedTTL checks a client marker and returns its ttl: "", "5m" or "1h".
+func (cc *CacheControl) CheckedTTL() (string, error) {
+	if cc.Type != "ephemeral" {
+		return "", badRequest(fmt.Sprintf("cache_control type %q is not supported; use \"ephemeral\"", cc.Type))
+	}
+	switch cc.TTL {
+	case "", "5m", "1h":
+		return cc.TTL, nil
+	}
+	return "", badRequest(fmt.Sprintf("cache_control ttl %q is not supported; use \"5m\" or \"1h\"", cc.TTL))
+}
+
 // CacheSite is where a cache marker sits, or CacheTTL for its ttl.
 type CacheSite uint8
 
