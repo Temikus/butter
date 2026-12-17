@@ -233,29 +233,29 @@ func (s *chatStream) messageStop() []byte {
 func streamUnknown(name, data []byte, err error) bool {
 	var p struct {
 		Type         respKind `json:"type"`
-		ContentBlock struct {
+		ContentBlock *struct {
 			Type respKind `json:"type"`
 		} `json:"content_block"`
-		Delta struct {
+		Delta *struct {
 			Type respKind `json:"type"`
 		} `json:"delta"`
 	}
 	var se *json.SyntaxError
-	if !errors.As(err, &se) {
-		// A type error leaves the other fields decoded.
-		_ = json.Unmarshal(data, &p)
-	}
-	kind := p.Type
+	probed := !errors.As(err, &se) && json.Unmarshal(data, &p) == nil
+	kind := p.Type // a type error leaves the type decoded
 	if kind == respKindUnknown {
 		kind = respKindOf(name)
 	}
-	switch kind {
-	case respKindUnknown:
+	switch {
+	case kind == respKindUnknown:
 		return true
-	case respKindContentBlockStart:
-		return p.ContentBlock.Type == respKindUnknown && se == nil
-	case respKindContentBlockDelta:
-		return p.Delta.Type == respKindUnknown && se == nil
+	case !probed:
+		// The data, its block or its delta is not an object.
+		return false
+	case kind == respKindContentBlockStart:
+		return p.ContentBlock != nil && p.ContentBlock.Type == respKindUnknown
+	case kind == respKindContentBlockDelta:
+		return p.Delta != nil && p.Delta.Type == respKindUnknown
 	}
 	return false
 }

@@ -490,6 +490,9 @@ func TestStreamUnknownEventsThatDoNotDecode(t *testing.T) {
 func TestStreamKnownEventsThatDoNotDecode(t *testing.T) {
 	for name, ev := range map[string]string{
 		"non-JSON content_block_delta":       "event: content_block_delta\ndata: not json\n\n",
+		"array content_block_delta":          "event: content_block_delta\ndata: [1]\n\n",
+		"string delta":                       sseEv("content_block_delta", `{"type":"content_block_delta","index":0,"delta":"x"}`),
+		"string content_block":               sseEv("content_block_start", `{"type":"content_block_start","index":0,"content_block":"x"}`),
 		"number text in text_delta":          sseBlockDelta("0", `{"type":"text_delta","text":5}`),
 		"object text in text block":          sseBlockStart("0", `{"type":"text","text":{"a":1}}`),
 		"number usage in message_delta":      sseEv("message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":3}`),
