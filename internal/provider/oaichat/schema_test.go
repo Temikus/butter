@@ -55,6 +55,73 @@ func TestStrictSchema(t *testing.T) {
 	}
 }
 
+// deepSchema nests depth levels that cycle through properties, items and
+// anyOf, and returns it with StrictSchema's expected output.
+func deepSchema(depth int) (in, want []byte) {
+	var pre, post, wantPost []byte
+	for i := range depth {
+		switch i % 3 {
+		case 0:
+			pre = append(pre, `{"type":"object","properties":{"a":`...)
+			post = append([]byte(`}}`), post...)
+			wantPost = append([]byte(`},"additionalProperties":false}`), wantPost...)
+		case 1:
+			pre = append(pre, `{"type":"array","items":`...)
+			post = append([]byte(`}`), post...)
+			wantPost = append([]byte(`}`), wantPost...)
+		case 2:
+			pre = append(pre, `{"anyOf":[`...)
+			post = append([]byte(`,{"type":"null"}]}`), post...)
+			wantPost = append([]byte(`,{"type":"null"}]}`), wantPost...)
+		}
+	}
+	leaf := `{"type":"string"}`
+	in = append(append(append([]byte{}, pre...), leaf...), post...)
+	want = append(append(append([]byte{}, pre...), leaf...), wantPost...)
+	return in, want
+}
+
+func TestStrictSchemaDeep(t *testing.T) {
+	for _, depth := range []int{1000, 5000} {
+		in, want := deepSchema(depth)
+		got, err := StrictSchema(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != string(want) {
+			t.Errorf("depth %d: output differs from expected", depth)
+		}
+	}
+}
+
+// benchSchema is a typical structured-output schema.
+var benchSchema = []byte(`{"type":"object","properties":{` +
+	`"id":{"type":"string"},"customer":{"type":"object","properties":{"name":{"type":"string"},"email":{"type":"string"}},"required":["name"]},` +
+	`"items":{"type":"array","items":{"type":"object","properties":{"sku":{"type":"string"},"qty":{"type":"integer"},"price":{"type":"number"}},"required":["sku","qty"]}},` +
+	`"shipping":{"anyOf":[{"type":"object","properties":{"address":{"type":"string"}}},{"type":"null"}]}},` +
+	`"required":["id","items"],"$defs":{"money":{"type":"object","properties":{"amount":{"type":"number"},"currency":{"type":"string"}}}}}`)
+
+// BenchmarkStrictSchema: ns/op on the deep cases grows with depth, not
+// with depth squared.
+func BenchmarkStrictSchema(b *testing.B) {
+	deep1k, _ := deepSchema(1000)
+	deep5k, _ := deepSchema(5000)
+	for _, bc := range []struct {
+		name string
+		in   []byte
+	}{{"typical", benchSchema}, {"depth-1000", deep1k}, {"depth-5000", deep5k}} {
+		b.Run(bc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(bc.in)))
+			for b.Loop() {
+				if _, err := StrictSchema(bc.in); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 // FuzzStrictSchema checks that the byte walk never panics and always
 // returns valid JSON.
 func FuzzStrictSchema(f *testing.F) {

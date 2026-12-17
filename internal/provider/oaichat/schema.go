@@ -61,94 +61,89 @@ func StrictSchema(raw []byte) ([]byte, error) {
 	if b[0] != '{' {
 		return nil, badRequest("response_format json_schema schema must be a JSON object")
 	}
-	return appendStrict(make([]byte, 0, len(b)+64), b), nil
+	dst, _ := appendStrict(make([]byte, 0, len(b)+64), b, 0)
+	return dst, nil
 }
 
-// appendStrict appends schema node v, which is compact, valid JSON. It
-// walks properties, $defs and definitions values, items as one schema,
-// and anyOf / allOf / oneOf entries; nothing else.
-func appendStrict(dst, v []byte) []byte {
-	if v[0] != '{' {
-		return append(dst, v...)
+// The append functions take compact, valid JSON v and the index i of a
+// value, append it to dst and return the index just past it. A walked
+// value is scanned only by the walk, never first by skipValue, so each
+// byte is read a bounded number of times at any depth.
+
+// appendStrict appends the schema node at v[i]. It walks properties, $defs
+// and definitions values, items as one schema, and anyOf / allOf / oneOf
+// entries; nothing else.
+func appendStrict(dst, v []byte, i int) ([]byte, int) {
+	if v[i] != '{' {
+		end := skipValue(v, i)
+		return append(dst, v[i:end]...), end
 	}
 	isObject, hasKey := false, false
 	dst = append(dst, '{')
-	n := 0
-	eachMember(v, func(key, val []byte) {
-		if n > 0 {
-			dst = append(dst, ',')
-		}
-		n++
+	for i++; v[i] != '}'; {
+		k := skipValue(v, i)
+		key := v[i:k]
 		dst = append(append(dst, key...), ':')
+		i = k + 1
 		switch string(key) {
-		case `"type"`:
-			isObject = string(val) == `"object"` || val[0] == '[' && hasElement(val, `"object"`)
-			dst = append(dst, val...)
-		case `"additionalProperties"`:
-			hasKey = true
-			dst = append(dst, val...)
 		case `"properties"`, `"$defs"`, `"definitions"`:
-			dst = appendSchemaMap(dst, val)
+			dst, i = appendSchemaMap(dst, v, i)
 		case `"items"`:
-			dst = appendStrict(dst, val)
+			dst, i = appendStrict(dst, v, i)
 		case `"anyOf"`, `"allOf"`, `"oneOf"`:
-			dst = appendSchemaList(dst, val)
+			dst, i = appendSchemaList(dst, v, i)
 		default:
-			dst = append(dst, val...)
+			end := skipValue(v, i)
+			val := v[i:end]
+			switch string(key) {
+			case `"type"`:
+				isObject = string(val) == `"object"` || val[0] == '[' && hasElement(val, `"object"`)
+			case `"additionalProperties"`:
+				hasKey = true
+			}
+			dst, i = append(dst, val...), end
 		}
-	})
+		if v[i] == ',' {
+			dst, i = append(dst, ','), i+1
+		}
+	}
 	if isObject && !hasKey {
 		dst = append(dst, `,"additionalProperties":false`...)
 	}
-	return append(dst, '}')
+	return append(dst, '}'), i + 1
 }
 
-// appendSchemaMap appends an object whose values are schemas.
-func appendSchemaMap(dst, v []byte) []byte {
-	if v[0] != '{' {
-		return append(dst, v...)
+// appendSchemaMap appends the object at v[i], whose values are schemas.
+func appendSchemaMap(dst, v []byte, i int) ([]byte, int) {
+	if v[i] != '{' {
+		end := skipValue(v, i)
+		return append(dst, v[i:end]...), end
 	}
 	dst = append(dst, '{')
-	n := 0
-	eachMember(v, func(key, sub []byte) {
-		if n > 0 {
-			dst = append(dst, ',')
+	for i++; v[i] != '}'; {
+		k := skipValue(v, i)
+		dst, i = appendStrict(append(append(dst, v[i:k]...), ':'), v, k+1)
+		if v[i] == ',' {
+			dst, i = append(dst, ','), i+1
 		}
-		n++
-		dst = appendStrict(append(append(dst, key...), ':'), sub)
-	})
-	return append(dst, '}')
+	}
+	return append(dst, '}'), i + 1
 }
 
-// appendSchemaList appends an array whose entries are schemas.
-func appendSchemaList(dst, v []byte) []byte {
-	if v[0] != '[' {
-		return append(dst, v...)
+// appendSchemaList appends the array at v[i], whose entries are schemas.
+func appendSchemaList(dst, v []byte, i int) ([]byte, int) {
+	if v[i] != '[' {
+		end := skipValue(v, i)
+		return append(dst, v[i:end]...), end
 	}
 	dst = append(dst, '[')
-	n := 0
-	eachElement(v, func(sub []byte) {
-		if n > 0 {
-			dst = append(dst, ',')
-		}
-		n++
-		dst = appendStrict(dst, sub)
-	})
-	return append(dst, ']')
-}
-
-// eachMember calls fn with each raw key (quoted) and value of compact
-// object v.
-func eachMember(v []byte, fn func(key, val []byte)) {
-	for i := 1; v[i] != '}'; {
-		k := skipValue(v, i)
-		end := skipValue(v, k+1)
-		fn(v[i:k], v[k+1:end])
-		i = end
+	for i++; v[i] != ']'; {
+		dst, i = appendStrict(dst, v, i)
 		if v[i] == ',' {
-			i++
+			dst, i = append(dst, ','), i+1
 		}
 	}
+	return append(dst, ']'), i + 1
 }
 
 // eachElement calls fn with each element of compact array v.
