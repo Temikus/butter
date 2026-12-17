@@ -101,23 +101,6 @@ func claudeChatVertexServer(t testing.TB, env *vertexEnv) *httptest.Server {
 		build(t)
 }
 
-// claudeChatDiff is a known difference: where the Bedrock output has
-// bedrock, the Vertex output has vertex.
-type claudeChatDiff struct{ bedrock, vertex string }
-
-// A Converse reply that omits a cache count gives no field; Vertex reports
-// a count of 0, which goes out as 0.
-var (
-	claudeChatNoCacheRead = func(total string) claudeChatDiff {
-		return claudeChatDiff{`"total_tokens":` + total + `,`,
-			`"total_tokens":` + total + `,"prompt_tokens_details":{"cached_tokens":0},"cache_read_input_tokens":0,`}
-	}
-	claudeChatNoCacheWrite = func(read string) claudeChatDiff {
-		return claudeChatDiff{`"cache_read_input_tokens":` + read + `}`,
-			`"cache_read_input_tokens":` + read + `,"cache_creation_input_tokens":0}`}
-	}
-)
-
 type claudeChatRow struct {
 	name    string
 	req     string
@@ -128,7 +111,6 @@ type claudeChatRow struct {
 	status       int
 	// refused: butter answers status without calling either upstream.
 	refused bool
-	known   []claudeChatDiff
 }
 
 const claudeChatSchema = `"response_format":{"type":"json_schema","json_schema":{"name":"person","description":"A person",` +
@@ -163,10 +145,9 @@ func claudeChatRows(t *testing.T) []claudeChatRow {
 				bedrocktest.Event("contentBlockDelta", `{"contentBlockIndex":2,"delta":{"toolUse":{"input":"{\"city\":\"Paris\"}"}}}`),
 				bedrocktest.Event("contentBlockStop", `{"contentBlockIndex":2}`),
 				bedrocktest.Event("messageStop", `{"stopReason":"tool_use"}`),
-				bedrocktest.Event("metadata", `{"usage":{"inputTokens":30,"outputTokens":80,"totalTokens":2158,"cacheReadInputTokens":2048},"metrics":{"latencyMs":1}}`),
+				bedrocktest.Event("metadata", `{"usage":{"inputTokens":30,"outputTokens":80,"totalTokens":2158,"cacheReadInputTokens":2048,"cacheWriteInputTokens":0},"metrics":{"latencyMs":1}}`),
 			),
-			vertex: "stream-thinking-tool.sse", status: 200,
-			known: []claudeChatDiff{claudeChatNoCacheWrite("2048")}},
+			vertex: "stream-thinking-tool.sse", status: 200},
 		{name: "structured-native", req: `{"model":"claude",` + claudeChatSchema + `,` + user + `}`,
 			bedrock: bedrocktest.JSON(`{"output":{"message":{"role":"assistant","content":[{"text":` + bedrockChatQuote(nativeJSON) + `}]}},` +
 				`"stopReason":"end_turn","usage":{"inputTokens":90,"outputTokens":30,"totalTokens":120},"metrics":{"latencyMs":1}}`),
@@ -181,14 +162,12 @@ func claudeChatRows(t *testing.T) []claudeChatRow {
 			bedrock: claudeChatBedrockStream(t, "stream-output-tool-client-tool.json"), vertex: "stream-output-tool-client-tool.sse", status: 200},
 		{name: "cache-write", req: `{"model":"claude",` + user + `}`,
 			bedrock: bedrocktest.JSON(`{"output":{"message":{"role":"assistant","content":[{"text":"Done."}]}},"stopReason":"end_turn",` +
-				`"usage":{"inputTokens":21,"outputTokens":393,"totalTokens":188500,"cacheWriteInputTokens":188086},"metrics":{"latencyMs":1}}`),
-			vertex: "response-cached-write.json", status: 200,
-			known: []claudeChatDiff{claudeChatNoCacheRead("188500")}},
+				`"usage":{"inputTokens":21,"outputTokens":393,"totalTokens":188500,"cacheReadInputTokens":0,"cacheWriteInputTokens":188086},"metrics":{"latencyMs":1}}`),
+			vertex: "response-cached-write.json", status: 200},
 		{name: "cache-read", req: `{"model":"claude",` + user + `}`,
 			bedrock: bedrocktest.JSON(`{"output":{"message":{"role":"assistant","content":[{"text":"Done."}]}},"stopReason":"end_turn",` +
-				`"usage":{"inputTokens":21,"outputTokens":393,"totalTokens":188500,"cacheReadInputTokens":188086},"metrics":{"latencyMs":1}}`),
-			vertex: "response-cached-read.json", status: 200,
-			known: []claudeChatDiff{claudeChatNoCacheWrite("188086")}},
+				`"usage":{"inputTokens":21,"outputTokens":393,"totalTokens":188500,"cacheReadInputTokens":188086,"cacheWriteInputTokens":0},"metrics":{"latencyMs":1}}`),
+			vertex: "response-cached-read.json", status: 200},
 		{name: "stop-context-window", req: `{"model":"claude",` + user + `}`,
 			bedrock: bedrocktest.JSON(`{"output":{"message":{"role":"assistant","content":[{"text":"The list goes on"}]}},` +
 				`"stopReason":"model_context_window_exceeded","usage":{"inputTokens":150000,"outputTokens":50000,"totalTokens":200000},"metrics":{"latencyMs":1}}`),
@@ -216,7 +195,7 @@ func claudeChatRows(t *testing.T) []claudeChatRow {
 
 // Every row goes through butter twice: once served by Bedrock, once by
 // Vertex. Both give the same status. A 200 gives the same body or chunks
-// once id and created are removed, apart from the row's known differences.
+// once id and created are removed.
 func TestVertexClaudeChat_BedrockParity(t *testing.T) {
 	for _, row := range claudeChatRows(t) {
 		t.Run(row.name, func(t *testing.T) {
@@ -249,12 +228,6 @@ func TestVertexClaudeChat_BedrockParity(t *testing.T) {
 			}
 
 			want := claudeChatNormalize(bRaw)
-			for _, d := range row.known {
-				if !strings.Contains(want, d.bedrock) {
-					t.Fatalf("known difference %q not in the Bedrock output:\n%s", d.bedrock, want)
-				}
-				want = strings.ReplaceAll(want, d.bedrock, d.vertex)
-			}
 			got := claudeChatNormalize(vRaw)
 			if !strings.Contains(row.req, `"stream":true`) {
 				if got != want {
