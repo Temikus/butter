@@ -45,7 +45,8 @@ func (p *Provider) claudeChat(ctx context.Context, req *provider.ChatRequest, m 
 }
 
 // claudeChatStream is claudeChat on streamRawPredict. The stream owns the
-// upstream body.
+// upstream body. An error before any content is returned here, so the
+// engine can fail over.
 func (p *Provider) claudeChatStream(ctx context.Context, req *provider.ChatRequest, m *model) (provider.Stream, error) {
 	body, includeUsage, err := p.buildClaudeChat(req, m, true)
 	if err != nil {
@@ -55,7 +56,11 @@ func (p *Provider) claudeChatStream(ctx context.Context, req *provider.ChatReque
 	if err != nil {
 		return nil, p.chatUpstreamError(err)
 	}
-	return anthropicchat.NewStream(ctx, resp.Body, m.alias, includeUsage), nil
+	s, err := anthropicchat.OpenStream(ctx, resp.Body, m.alias, includeUsage)
+	if err != nil {
+		return nil, p.prefixed(err)
+	}
+	return s, nil
 }
 
 // buildClaudeChat returns the Messages body for req. req is not changed.

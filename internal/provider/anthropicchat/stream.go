@@ -22,6 +22,23 @@ const streamBufSize = 4 << 10
 // alias model. includeUsage adds the final usage chunk. The stream owns
 // body and closes it, also as soon as ctx is done.
 func NewStream(ctx context.Context, body io.ReadCloser, model string, includeUsage bool) provider.Stream {
+	return newChatStream(ctx, body, model, includeUsage)
+}
+
+// OpenStream is NewStream, but it first reads up to the first chunk with
+// content. An error before any content is its error, so the engine can
+// fail over before the transport sends a 200. On an error the body is
+// closed. The chunks read are the stream's first chunks.
+func OpenStream(ctx context.Context, body io.ReadCloser, model string, includeUsage bool) (provider.Stream, error) {
+	s := newChatStream(ctx, body, model, includeUsage)
+	if err := s.readAhead(); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func newChatStream(ctx context.Context, body io.ReadCloser, model string, includeUsage bool) *chatStream {
 	s := &chatStream{
 		ctx:             ctx,
 		body:            body,
@@ -33,6 +50,26 @@ func NewStream(ctx context.Context, body io.ReadCloser, model string, includeUsa
 	}
 	s.stopClose = context.AfterFunc(ctx, func() { _ = s.closeBody() })
 	return s
+}
+
+// readAhead holds the chunks up to the first one that is not the role
+// chunk. Content is every other chunk: text, reasoning, a tool call or
+// its arguments, or the finish chunk.
+func (s *chatStream) readAhead() error {
+	s.held = s.heldBuf[:0]
+	for {
+		c, err := s.next()
+		if err != nil {
+			if err == io.EOF {
+				return nil
+			}
+			return err
+		}
+		s.held = append(s.held, c)
+		if !s.role {
+			return nil
+		}
+	}
 }
 
 // chatStream turns Anthropic stream events into OpenAI chunks, which the
@@ -49,6 +86,9 @@ type chatStream struct {
 	head         []byte // from oaichat.StreamHead, made at message_start
 	includeUsage bool
 	ev           streamEvent // reused for every event
+	role         bool        // the last chunk was the role chunk
+	held         [][]byte    // chunks readAhead read, sent first
+	heldBuf      [2][]byte   // held's array: the role chunk and one more
 
 	usage      respUsage // cumulative: each message_delta replaces what it carries
 	stopReason string
@@ -113,6 +153,16 @@ type streamDelta struct {
 // error. A body that ends before message_stop is an error, so the
 // transport sends no [DONE].
 func (s *chatStream) Next() ([]byte, error) {
+	if len(s.held) > 0 {
+		c := s.held[0]
+		s.held[0] = nil
+		s.held = s.held[1:]
+		return c, nil
+	}
+	return s.next()
+}
+
+func (s *chatStream) next() ([]byte, error) {
 	for {
 		if c := s.pending; c != nil {
 			s.pending = nil
@@ -175,6 +225,7 @@ func (s *chatStream) event(name, data []byte) ([]byte, error) {
 	if kind == respKindUnknown {
 		kind = respKindOf(name)
 	}
+	s.role = kind == respKindMessageStart
 	switch kind {
 	case respKindMessageStart:
 		return s.messageStart(ev), nil

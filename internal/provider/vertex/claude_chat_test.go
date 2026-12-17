@@ -10,11 +10,13 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/temikus/butter/internal/provider"
 	"github.com/temikus/butter/internal/provider/anthropicchat"
@@ -365,6 +367,86 @@ func TestClaudeChatUpstreamErrors(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// An error event before any content is ChatCompletionStream's error, so
+// the engine can fail over; after content it ends the stream as before.
+func TestClaudeChatStreamErrorEvent(t *testing.T) {
+	start := "event: message_start\ndata: " + `{"type":"message_start","message":{"id":"msg_test_01","type":"message","role":"assistant","content":[]}}` + "\n\n"
+	text := "event: content_block_delta\ndata: " + `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"par"}}` + "\n\n"
+	overloaded := "event: error\ndata: " + `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}` + "\n\n"
+	for name, sse := range map[string]string{
+		"error first":              overloaded,
+		"message_start then error": start + overloaded,
+	} {
+		up := newClaudeUpstream(t, http.StatusOK, "text/event-stream", []byte(sse))
+		p := claudeChatProvider(t, up, nil)
+		s, err := p.ChatCompletionStream(context.Background(), chatReq("claude-coach", chatHi))
+		var pe *provider.ProviderError
+		if s != nil || !errors.As(err, &pe) || pe.StatusCode != 529 || pe.Message != `vertex provider "vertex-test": Overloaded` {
+			t.Errorf("%s: ChatCompletionStream = %v, %v; want nil, ProviderError 529", name, s, err)
+		}
+	}
+
+	up := newClaudeUpstream(t, http.StatusOK, "text/event-stream", []byte(start+text+overloaded))
+	p := claudeChatProvider(t, up, nil)
+	s, err := p.ChatCompletionStream(context.Background(), chatReq("claude-coach", chatHi))
+	if err != nil {
+		t.Fatalf("content then error: ChatCompletionStream: %v", err)
+	}
+	defer s.Close()
+	for _, want := range []string{`"role":"assistant"`, `"content":"par"`} {
+		if c, err := s.Next(); err != nil || !strings.Contains(string(c), want) {
+			t.Fatalf("Next = %s, %v; want a chunk with %s", c, err, want)
+		}
+	}
+	var pe *provider.ProviderError
+	if _, err := s.Next(); !errors.As(err, &pe) || pe.StatusCode != 529 {
+		t.Fatalf("end = %v, want ProviderError 529", err)
+	}
+}
+
+// cancelAfterHeaders cancels once a streamRawPredict reply's headers have
+// arrived, so the context is done when the stream starts to read ahead.
+type cancelAfterHeaders struct{ cancel context.CancelFunc }
+
+func (c cancelAfterHeaders) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := http.DefaultTransport.RoundTrip(r)
+	if err == nil && strings.HasSuffix(r.URL.Path, ":streamRawPredict") {
+		c.cancel()
+	}
+	return resp, err
+}
+
+// A done context while the stream reads ahead closes the upstream body
+// and returns the context error.
+func TestClaudeChatStreamDoneContextBeforeContent(t *testing.T) {
+	gone := make(chan struct{})
+	up := &claudeUpstream{}
+	up.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_test_01\"}}\n\n")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+		close(gone)
+	}))
+	t.Cleanup(up.Close)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	p, err := New(claudeConfig(t, newTokenServer(t), up.URL), &http.Client{Transport: cancelAfterHeaders{cancel}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+	s, err := p.ChatCompletionStream(ctx, chatReq("claude-coach", chatHi))
+	if s != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("ChatCompletionStream = %v, %v; want nil, context.Canceled", s, err)
+	}
+	select {
+	case <-gone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("upstream body still open")
 	}
 }
 

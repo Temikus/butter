@@ -434,6 +434,100 @@ func TestStreamDoneContext(t *testing.T) {
 	}
 }
 
+// An error before any content is OpenStream's error, with the error
+// event's status, so the engine can fail over. The body is closed.
+func TestOpenStreamErrorBeforeContent(t *testing.T) {
+	overloaded := sseEv("error", `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`)
+	limited := sseEv("error", `{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}`)
+	for name, tc := range map[string]struct {
+		sse    string
+		status int
+		msg    string
+	}{
+		"error first":               {overloaded + sseStop, 529, "Overloaded"},
+		"message_start then error":  {sseStart("") + overloaded, 529, "Overloaded"},
+		"ping and empty text first": {sseStart("") + sseEv("ping", `{"type":"ping"}`) + sseBlockStart("0", `{"type":"text","text":""}`) + limited, http.StatusTooManyRequests, "slow down"},
+		"body ends":                 {sseStart(""), http.StatusBadGateway, "stream ended before message_stop"},
+		"empty body":                {"", http.StatusBadGateway, "stream ended before message_stop"},
+	} {
+		body := &streamBody{Reader: strings.NewReader(tc.sse)}
+		st, err := OpenStream(context.Background(), body, "claude", true)
+		var pe *provider.ProviderError
+		if st != nil || !errors.As(err, &pe) || pe.StatusCode != tc.status || pe.Message != tc.msg {
+			t.Errorf("%s: OpenStream = %v, %v; want nil, ProviderError %d %q", name, st, err, tc.status, tc.msg)
+		}
+		if body.closes.Load() == 0 {
+			t.Errorf("%s: body not closed", name)
+		}
+	}
+}
+
+// After the first content chunk an error ends the stream as before.
+func TestOpenStreamErrorAfterContent(t *testing.T) {
+	body := &streamBody{Reader: strings.NewReader(sseStart("") +
+		sseBlockDelta("0", `{"type":"text_delta","text":"par"}`) +
+		sseEv("error", `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`))}
+	st, err := OpenStream(context.Background(), body, "claude", true)
+	if err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+	defer st.Close()
+	chunks, err := streamReadAll(t, st)
+	streamCheck(t, chunks, chunkRole, chunkText("par"))
+	var pe *provider.ProviderError
+	if !errors.As(err, &pe) || pe.StatusCode != 529 {
+		t.Fatalf("end = %v, want ProviderError 529", err)
+	}
+}
+
+// The chunks read ahead come out first, in order, then the rest: the
+// stream is the one NewStream gives.
+func TestOpenStreamHeldChunks(t *testing.T) {
+	for name, sse := range map[string]string{
+		"text":           string(respFixture(t, "stream-text.sse")),
+		"tool":           string(respFixture(t, "stream-tool.sse")),
+		"thinking":       string(respFixture(t, "stream-thinking.sse")),
+		"finish first":   sseStart(`{"input_tokens":3,"output_tokens":1}`) + sseMsgDelta(`"end_turn"`, `{"output_tokens":1}`) + sseStop,
+		"two starts":     sseStart("") + sseStart("") + sseBlockDelta("0", `{"type":"text_delta","text":"hi"}`) + sseStop,
+		"empty thinking": sseStart("") + sseBlockDelta("0", `{"type":"thinking_delta","thinking":""}`) + sseStop,
+	} {
+		want := streamRun(t, sse, true)
+		st, err := OpenStream(context.Background(), &streamBody{Reader: strings.NewReader(sse)}, "claude", true)
+		if err != nil {
+			t.Fatalf("%s: OpenStream: %v", name, err)
+		}
+		got, err := streamReadAll(t, st)
+		_ = st.Close()
+		if err != io.EOF {
+			t.Fatalf("%s: end = %v, want io.EOF", name, err)
+		}
+		t.Run(name, func(t *testing.T) { streamCheck(t, got, want...) })
+	}
+}
+
+// A done context while OpenStream reads ahead closes the body and returns
+// the context error.
+func TestOpenStreamDoneContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	body := &streamBlockingBody{first: make(chan struct{}), closed: make(chan struct{})}
+	go func() {
+		for deadline := time.Now().Add(5 * time.Second); body.reads.Load() < 2 && time.Now().Before(deadline); {
+			runtime.Gosched()
+		}
+		cancel()
+	}()
+	st, err := OpenStream(ctx, body, "claude", false)
+	if st != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("OpenStream = %v, %v; want nil, context.Canceled", st, err)
+	}
+	select {
+	case <-body.closed:
+	default:
+		t.Fatal("body not closed")
+	}
+}
+
 // BenchmarkMessagesStreamChunk prices one event's decode and translation,
 // without the SSE read; its sub-benchmarks match BenchmarkConverseStreamChunk's.
 func BenchmarkMessagesStreamChunk(b *testing.B) {
