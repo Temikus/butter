@@ -63,16 +63,24 @@ func deepSchema(depth int) (in, want []byte) {
 		switch i % 3 {
 		case 0:
 			pre = append(pre, `{"type":"object","properties":{"a":`...)
-			post = append([]byte(`}}`), post...)
-			wantPost = append([]byte(`},"additionalProperties":false}`), wantPost...)
 		case 1:
 			pre = append(pre, `{"type":"array","items":`...)
-			post = append([]byte(`}`), post...)
-			wantPost = append([]byte(`}`), wantPost...)
 		case 2:
 			pre = append(pre, `{"anyOf":[`...)
-			post = append([]byte(`,{"type":"null"}]}`), post...)
-			wantPost = append([]byte(`,{"type":"null"}]}`), wantPost...)
+		}
+	}
+	// Close the levels innermost first.
+	for i := depth - 1; i >= 0; i-- {
+		switch i % 3 {
+		case 0:
+			post = append(post, `}}`...)
+			wantPost = append(wantPost, `},"additionalProperties":false}`...)
+		case 1:
+			post = append(post, `}`...)
+			wantPost = append(wantPost, `}`...)
+		case 2:
+			post = append(post, `,{"type":"null"}]}`...)
+			wantPost = append(wantPost, `,{"type":"null"}]}`...)
 		}
 	}
 	leaf := `{"type":"string"}`
