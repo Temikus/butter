@@ -12,9 +12,11 @@ import (
 	"github.com/temikus/butter/internal/provider/oaichat"
 )
 
-// streamBufSize is the SSE read buffer. A longer line still reads, into a
-// buffer of its own.
-const streamBufSize = 16 << 10
+// streamBufSize is the SSE read buffer, 4 KiB as in the other SSE
+// readers: one is held per open stream, and most events are small deltas.
+// A longer line (a signature, redacted thinking) reads into a buffer of
+// its own.
+const streamBufSize = 4 << 10
 
 // NewStream turns an Anthropic Messages SSE body into OpenAI chunks for
 // alias model. includeUsage adds the final usage chunk. The stream owns
