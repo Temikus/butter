@@ -221,7 +221,7 @@ func main() { //nolint:gocyclo // composition root: wires config, providers, plu
 
 	// Config hot-reload: poll for file changes and reload routing/keys atomically.
 	watcher := config.NewWatcher(*configPath, 5*time.Second, logger, func(newCfg *config.Config) {
-		engine.Reload(newCfg)
+		engine.Reload(newCfg, registry)
 	})
 	watcher.Start()
 
