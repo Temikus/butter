@@ -494,7 +494,8 @@ App-key usage records `prompt_tokens` and output tokens (`completion_tokens`, wh
 
 - AWS errors keep Bedrock's HTTP status and message, so `retry_on` and failover work as for other providers. The message keeps the AWS SDK's prefix, such as `operation error Bedrock Runtime: Converse, https response error StatusCode: 400, RequestID: ...`.
 - A call that fails after Bedrock's 200 reply gives a 504 on a timeout and a 502 on a bad reply, so `retry_on: [502, 504]` covers them.
-- A Bedrock error in the middle of a stream ends the stream without `[DONE]`. Chunks already sent stay sent, and there is no failover.
+- An exception event in a chat stream before any content (anything but the role chunk) is the request's error, with the status AWS gives that exception: 429 throttling, 424 model stream error, 500, 503 or 400. So `retry_on` and failover apply, and the client sees nothing of that attempt.
+- Any other error in the middle of a stream, after the first chat content or in a `/v1/messages` stream, ends the stream (a chat stream without `[DONE]`). Chunks already sent stay sent, and there is no failover.
 - Bedrock calls use Butter's shared HTTP client (HTTP/1.1, one connection per concurrent call, up to 1024 idle connections per host). `server.write_timeout` is its idle timeout: it bounds connect, TLS and the wait for each read from Bedrock, not the length of a stream. The provider's `timeout` replaces it for Bedrock.
 - The AWS SDK makes up to `max_attempts` attempts per call (default 3), and each attempt can wait out the timeout, plus the SDK's backoff between attempts. In our live test, `timeout: 50ms` with `max_attempts: 2` gave the 504 after about 1.9 s. Butter's failover then repeats the whole call for each `retry_on` retry, so the counts multiply: `max_attempts: 3` with 2 attempts in Butter can make 6 calls. Set `max_attempts: 1` to leave retries to Butter.
 - AWS SDK log lines go to Butter's log with `provider=<name>` and `source=aws-sdk`: SDK warnings at WARN, the rest at DEBUG.
@@ -666,6 +667,7 @@ For Claude, this path accepts and refuses the same requests as Bedrock chat, and
 - [Reasoning](#bedrock-reasoning), with `thinking_budgets` on the vertex provider.
 - [Prompt caching](#bedrock-prompt-caching): markers, `ttl`, injection points and `request_injection_points`. There is no `cache_control_mode`: Claude caches at every site, so both modes would act the same.
 - [Usage](#bedrock-usage), from Anthropic's `input_tokens`, `cache_read_input_tokens` and `cache_creation_input_tokens`. App-key usage is recorded, streaming and not.
+- [Stream errors](#bedrock-errors-timeouts-and-retries): an `error` event before any content is the request's error, with its error type's status (529 for `overloaded_error`, 429 for `rate_limit_error`), so `retry_on` and failover apply. After the first content it ends the stream without `[DONE]`, and there is no failover.
 
 Differences from Bedrock that a client can see:
 
@@ -673,7 +675,6 @@ Differences from Bedrock that a client can see:
 - `id` is `chatcmpl-` plus Anthropic's message ID. `model` is the alias on both.
 - Redacted reasoning `data` is Anthropic's string as sent, and Bedrock's is base64 of Bedrock's bytes. We have not checked that the two match.
 - An upstream 4xx or 5xx keeps its status. The message is the upstream's `error.message`, after `vertex provider "<name>": `. A `/v1/messages` client still gets the raw Anthropic body.
-- An `error` event in the middle of a stream ends the stream. Chunks already sent stay sent, and there is no failover.
 
 An unlisted Claude name under `allow_unlisted_models` gets chat too, with the provider's `drop_params`, `thinking_budgets` and `default_max_tokens`, and no injection points. For which locations serve which Claude models, see [Regions](#regions).
 
