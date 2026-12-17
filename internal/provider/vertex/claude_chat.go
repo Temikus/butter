@@ -2,6 +2,7 @@ package vertex
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -22,7 +23,7 @@ func (p *Provider) claudeChat(ctx context.Context, req *provider.ChatRequest, m 
 	}
 	resp, err := p.sendClaude(ctx, m.predictURL(false), body, nil)
 	if err != nil {
-		return nil, err
+		return nil, p.chatUpstreamError(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	raw, err := io.ReadAll(resp.Body)
@@ -52,7 +53,7 @@ func (p *Provider) claudeChatStream(ctx context.Context, req *provider.ChatReque
 	}
 	resp, err := p.sendClaude(ctx, m.predictURL(true), body, nil)
 	if err != nil {
-		return nil, err
+		return nil, p.chatUpstreamError(err)
 	}
 	return anthropicchat.NewStream(ctx, resp.Body, m.alias, includeUsage), nil
 }
@@ -165,6 +166,26 @@ func claudeOnlyKey(mc ModelConfig) string {
 		return "default_max_tokens"
 	}
 	return ""
+}
+
+// chatUpstreamError gives a chat client the upstream's error.message, which
+// Anthropic and Google error bodies both carry, after the provider name.
+// Any other message, and the status, are kept. /v1/messages clients get the
+// raw body instead.
+func (p *Provider) chatUpstreamError(err error) error {
+	var pe *provider.ProviderError
+	if !errors.As(err, &pe) {
+		return err
+	}
+	var body struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal([]byte(pe.Message), &body) != nil || body.Error.Message == "" {
+		return err
+	}
+	return &provider.ProviderError{StatusCode: pe.StatusCode, Message: fmt.Sprintf("vertex provider %q: %s", p.name, body.Error.Message)}
 }
 
 // prefixed adds the provider name to a translator ProviderError.

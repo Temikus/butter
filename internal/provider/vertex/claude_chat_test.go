@@ -320,19 +320,34 @@ func TestClaudeChatNoToken503(t *testing.T) {
 	}
 }
 
-// An upstream error status is a ProviderError with that status and the
-// upstream body, through the same mapping as /v1/messages.
+// An upstream error status is a ProviderError with that status. Its
+// message is the upstream's error.message, from an Anthropic or a Google
+// error body, after the provider name; any other body is kept as is.
 func TestClaudeChatUpstreamErrors(t *testing.T) {
 	cases := []struct {
+		name   string
 		status int
 		body   string
+		want   string
 	}{
-		{http.StatusTooManyRequests, `{"error":{"code":429,"message":"Resource exhausted","status":"RESOURCE_EXHAUSTED"}}`},
-		{http.StatusBadRequest, `{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: 200000 > 64000, which is the maximum allowed"}}`},
+		{
+			name: "anthropic", status: http.StatusBadRequest,
+			body: `{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: 200000 > 64000, which is the maximum allowed"}}`,
+			want: `vertex provider "vertex-test": max_tokens: 200000 > 64000, which is the maximum allowed`,
+		},
+		{
+			name: "google", status: http.StatusTooManyRequests,
+			body: `{"error":{"code":429,"message":"Resource exhausted","status":"RESOURCE_EXHAUSTED"}}`,
+			want: `vertex provider "vertex-test": Resource exhausted`,
+		},
+		{name: "not JSON", status: http.StatusBadGateway, body: `upstream connect error`, want: `upstream connect error`},
+		{name: "google list", status: http.StatusNotFound, body: `[{"error":{"code":404,"message":"x"}}]`, want: `[{"error":{"code":404,"message":"x"}}]`},
+		{name: "string error", status: http.StatusInternalServerError, body: `{"error":"internal"}`, want: `{"error":"internal"}`},
+		{name: "empty message", status: http.StatusInternalServerError, body: `{"error":{"message":""}}`, want: `{"error":{"message":""}}`},
 	}
 	for _, tc := range cases {
 		for _, stream := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%d stream %v", tc.status, stream), func(t *testing.T) {
+			t.Run(fmt.Sprintf("%s stream %v", tc.name, stream), func(t *testing.T) {
 				up := newClaudeUpstream(t, tc.status, "application/json", []byte(tc.body))
 				p := claudeChatProvider(t, up, nil)
 				var err error
@@ -345,11 +360,23 @@ func TestClaudeChatUpstreamErrors(t *testing.T) {
 				if !errors.As(err, &pe) || pe.StatusCode != tc.status {
 					t.Fatalf("err = %v, want ProviderError %d", err, tc.status)
 				}
-				if !strings.Contains(pe.Message, tc.body) {
-					t.Errorf("message %q does not carry the upstream body", pe.Message)
+				if pe.Message != tc.want {
+					t.Errorf("message = %q, want %q", pe.Message, tc.want)
 				}
 			})
 		}
+	}
+}
+
+// /v1/messages keeps relaying the raw upstream error body.
+func TestClaudeNativeErrorBodyUnchanged(t *testing.T) {
+	const body = `{"type":"error","error":{"type":"invalid_request_error","message":"bad"}}`
+	up := newClaudeUpstream(t, http.StatusBadRequest, "application/json", []byte(body))
+	p := claudeChatProvider(t, up, nil)
+	_, err := p.HandleAnthropicNative(context.Background(), claudeBody(t, map[string]any{"model": "claude-coach"}), http.Header{})
+	var pe *provider.ProviderError
+	if !errors.As(err, &pe) || pe.StatusCode != http.StatusBadRequest || pe.Message != body {
+		t.Fatalf("err = %v, want ProviderError 400 with the raw body", err)
 	}
 }
 
