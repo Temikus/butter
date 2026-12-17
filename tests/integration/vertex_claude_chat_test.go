@@ -323,6 +323,74 @@ func TestVertexClaudeChat_Failover(t *testing.T) {
 	}
 }
 
+// One alias on both providers; the first one's stream errors before any
+// content, after its 200. Butter fails over and the client gets the
+// second provider's whole stream, as that provider alone sends it.
+func TestVertexClaudeChat_StreamErrorBeforeContentFailsOver(t *testing.T) {
+	const req = `{"model":"claude","stream":true,"messages":[{"role":"user","content":"hi"}]}`
+	// Bedrock throttles (429, in retry_on: three attempts); Vertex is
+	// overloaded (529, not in retry_on: one attempt).
+	bedrockErr := bedrocktest.Stream(
+		bedrocktest.Event("messageStart", `{"role":"assistant"}`),
+		bedrocktest.Exception("throttlingException", "slow down"))
+	vertexErr := []byte("event: message_start\ndata: " +
+		`{"type":"message_start","message":{"id":"msg_test_01","type":"message","role":"assistant","content":[]}}` + "\n\n" +
+		"event: error\ndata: " + `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}` + "\n\n")
+
+	for _, bedrockFirst := range []bool{true, false} {
+		name := "vertex-then-bedrock"
+		if bedrockFirst {
+			name = "bedrock-then-vertex"
+		}
+		t.Run(name, func(t *testing.T) {
+			brep := claudeChatBedrockStream(t, "stream-text.json")
+			order := []string{"vertex-claude", "bedrock"}
+			if bedrockFirst {
+				brep, order = bedrockErr, []string{"bedrock", "vertex-claude"}
+			}
+			bmock := claudeChatBedrockMock(t, brep)
+			env := claudeChatVertexEnv(t, "stream-text.sse", 0)
+			if !bedrockFirst {
+				env.up.setReplies(func(r *vertexReplies) { r.claudeStream = vertexErr })
+			}
+			butter := newServerCfg().
+				withBedrock(bedrock.Config{AWS: bmock.AWSConfig("us-east-1"), Region: "us-east-1", Models: claudeChatBedrockModels}).
+				withVertex("vertex-claude", env.config(claudeChatVertexModels)).
+				withModel("claude", order...).
+				withFailover().
+				build(t)
+
+			status, raw := post(t, butter.URL+"/v1/chat/completions", req, nil)
+			if status != http.StatusOK {
+				t.Fatalf("status %d: %s", status, raw)
+			}
+			bedrockChatSSE(t, raw) // checks the chunks and the [DONE]
+
+			var alone *httptest.Server
+			if bedrockFirst {
+				alone = claudeChatVertexServer(t, claudeChatVertexEnv(t, "stream-text.sse", 0))
+			} else {
+				alone = claudeChatBedrockServer(t, claudeChatBedrockMock(t, claudeChatBedrockStream(t, "stream-text.json")))
+			}
+			wantStatus, want := post(t, alone.URL+"/v1/chat/completions", req, nil)
+			if wantStatus != http.StatusOK {
+				t.Fatalf("serving provider alone: status %d: %s", wantStatus, want)
+			}
+			if got, want := claudeChatNormalize(raw), claudeChatNormalize(want); got != want {
+				t.Errorf("stream:\n%s\nwant the serving provider's:\n%s", got, want)
+			}
+
+			failing, serving, wantFailing := len(bmock.Calls()), len(env.up.Calls()), 3
+			if !bedrockFirst {
+				failing, serving, wantFailing = serving, failing, 1
+			}
+			if failing != wantFailing || serving != 1 {
+				t.Errorf("calls: failing provider %d, serving provider %d, want %d, 1", failing, serving, wantFailing)
+			}
+		})
+	}
+}
+
 // App-key usage on both chat paths. The stream request carries no
 // stream_options: the transport adds include_usage. Counts include cache
 // reads and writes.
