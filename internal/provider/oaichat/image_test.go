@@ -40,6 +40,7 @@ func TestDataURI(t *testing.T) {
 var base64Cases = []string{
 	"", "AAAA", "AAA=", "AA==", "iVBORw0KGgo=", "/9j/4A==", "+/+/",
 	"A", "AA", "AAA", "AAAAA", "A===", "====", "AA=A", "AA==AAAA", "AAA=AAAA", "AA=", "A=AA",
+	"AAAA====", "AAAAA===", "AAA==", "AA===", "AA==\n==",
 	"AA\n==", "AA=\n=", "\nAAAA\r\n", "AA\rAA", "AAAA\n\n", "\n", "\r\n",
 	"AA AA", "AA\tAA", "AAA-", "AAA_", "***", "AAA\x00", "AAÄA", "AB==", "AAB=",
 }
