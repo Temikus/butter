@@ -145,7 +145,7 @@ providers:
   #     claude-sonnet-team-a:
   #       id: claude-sonnet-4-6             # or publisher/model, e.g. anthropic/claude-sonnet-4-6
   #       region: us-east5                  # per-alias location overrides the default
-  #       # default_max_tokens: 16000       # max_tokens when the client sends none (default: the model's maximum output); a client's own value is sent as is
+  #       # default_max_tokens: 16000       # max_tokens when the client sends none (default: read from the Claude version in id, see README "Claude chat max_tokens"); a client's own value is sent as is
   #       # structured_output, forced_tool_choice, cache_control_injection_points and
   #       # request_injection_points work as on Bedrock, on Claude aliases only
   #
