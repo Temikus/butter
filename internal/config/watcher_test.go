@@ -176,3 +176,63 @@ func TestWatcherStopIdempotent(t *testing.T) {
 	w.Stop()
 	w.Stop()
 }
+
+// triggerReload rewrites path with a later mtime so the next poll reloads it.
+func triggerReload(t *testing.T, path string) {
+	t.Helper()
+	atomicWriteFile(t, path, minimalConfigAlt)
+	future := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(path, future, future); err != nil {
+		t.Fatalf("chtimes: %v", err)
+	}
+}
+
+func TestWatcherStopWaitsForInFlightOnChange(t *testing.T) {
+	path := writeTempConfig(t, minimalConfig)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var finished atomic.Bool
+	w := NewWatcher(path, 10*time.Millisecond, newDiscardLogger(), func(_ *Config) {
+		close(entered)
+		<-release
+		finished.Store(true)
+	})
+	w.Start()
+	triggerReload(t, path)
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timeout: onChange was not called")
+	}
+	stopped := make(chan struct{})
+	go func() {
+		w.Stop()
+		close(stopped)
+	}()
+	// Stop must still be waiting: onChange has not been released.
+	select {
+	case <-stopped:
+		close(release)
+		t.Fatal("Stop returned while onChange was still running")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timeout: Stop did not return after onChange finished")
+	}
+	if !finished.Load() {
+		t.Fatal("Stop returned before onChange finished")
+	}
+}
+
+func TestWatcherStopWithoutStart(t *testing.T) {
+	path := writeTempConfig(t, minimalConfig)
+	w := NewWatcher(path, 10*time.Millisecond, newDiscardLogger(), func(_ *Config) {})
+	// No loop runs, so Stop must not wait for one.
+	w.Stop()
+	w.Stop()
+}
