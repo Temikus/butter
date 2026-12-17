@@ -176,3 +176,48 @@ func TestWatcherStopIdempotent(t *testing.T) {
 	w.Stop()
 	w.Stop()
 }
+
+// triggerReload rewrites path with a later mtime so the next poll reloads it.
+func triggerReload(t *testing.T, path string) {
+	t.Helper()
+	atomicWriteFile(t, path, minimalConfigAlt)
+	future := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(path, future, future); err != nil {
+		t.Fatalf("chtimes: %v", err)
+	}
+}
+
+func TestWatcherStopWaitsForInFlightOnChange(t *testing.T) {
+	path := writeTempConfig(t, minimalConfig)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var finished atomic.Bool
+	w := NewWatcher(path, 10*time.Millisecond, newDiscardLogger(), func(_ *Config) {
+		close(entered)
+		<-release
+		finished.Store(true)
+	})
+	w.Start()
+	triggerReload(t, path)
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timeout: onChange was not called")
+	}
+	// Release only after Stop has had time to return early, as the old code did.
+	time.AfterFunc(50*time.Millisecond, func() { close(release) })
+	w.Stop()
+	if !finished.Load() {
+		t.Fatal("Stop returned while onChange was still running")
+	}
+}
+
+func TestWatcherStopWithoutStart(t *testing.T) {
+	path := writeTempConfig(t, minimalConfig)
+	w := NewWatcher(path, 10*time.Millisecond, newDiscardLogger(), func(_ *Config) {})
+	// No loop runs, so Stop must not wait for one.
+	w.Stop()
+	w.Stop()
+}
