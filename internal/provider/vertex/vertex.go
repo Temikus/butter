@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/temikus/butter/internal/provider"
+	"github.com/temikus/butter/internal/provider/oaichat"
 )
 
 // Config configures one Vertex provider. It mirrors the provider's YAML
@@ -36,6 +37,11 @@ type Config struct {
 	SafetySettingsMode  string
 	DropParams          []string
 	AllowUnlistedModels bool
+	// Claude chat. ThinkingBudgets sets budget_tokens per reasoning_effort
+	// level for Claude older than 4.6. DefaultMaxTokens is max_tokens when
+	// the client sends none; nil means the model's maximum output.
+	ThinkingBudgets  map[string]int
+	DefaultMaxTokens *int
 	// Logger defaults to slog.Default().
 	Logger *slog.Logger
 }
@@ -56,6 +62,10 @@ type Provider struct {
 
 	allowUnlisted    bool
 	unlistedDefaults model // provider-level values for unlisted names
+
+	// Claude chat provider defaults; defaultMaxTokens 0 means none.
+	budgets          *oaichat.ThinkingBudgets
+	defaultMaxTokens int32
 }
 
 // New validates cfg, loads the credentials and makes a first token fetch.

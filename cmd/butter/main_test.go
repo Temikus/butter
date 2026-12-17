@@ -374,6 +374,78 @@ func TestVertexCredentialsEnvAndSafety(t *testing.T) {
 	}
 }
 
+// The Claude chat keys reach vertex: the provider's thinking_budgets and
+// default_max_tokens, and the alias keys, are seen in the upstream body.
+func TestVertexClaudeChatKeys(t *testing.T) {
+	ts := newTokenServer(t)
+	sa := writeFile(t, "sa.json", testSA(t, ts.URL))
+	var mu sync.Mutex
+	var gotBody string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		gotBody = string(b)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"msg_test_01","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`))
+	}))
+	t.Cleanup(up.Close)
+	last := func() string { mu.Lock(); defer mu.Unlock(); return gotBody }
+
+	var logOut strings.Builder
+	registry, err := loadProvidersLog(t, `
+  vx:
+    type: vertex
+    project: test-project
+    credentials_file: `+sa+`
+    base_url: `+up.URL+`
+    region: us-east5
+    thinking_budgets: {low: 3000}
+    default_max_tokens: 9000
+    models:
+      haiku: {id: claude-haiku-4-5@20251001}
+      sonnet:
+        id: claude-sonnet-4-6
+        default_max_tokens: 777
+        structured_output: tool
+        request_injection_points: false
+        cache_control_injection_points:
+          - {location: message, role: user, control: {type: ephemeral, ttl: 1h}}
+      auto: {id: claude-sonnet-4-6, forced_tool_choice: auto}
+      flash: {id: gemini-3.5-flash}
+`, &logOut)
+	if err != nil {
+		t.Fatalf("registerProviders: %v", err)
+	}
+	p, err := registry.Get("vx")
+	if err != nil {
+		t.Fatal(err)
+	}
+	chat := func(model, extra string) string {
+		t.Helper()
+		body := `{"model":"` + model + `","messages":[{"role":"user","content":"Hi"}]` + extra + `}`
+		if _, err := p.ChatCompletion(context.Background(), &provider.ChatRequest{Model: model, RawBody: []byte(body)}); err != nil {
+			t.Fatalf("%s: ChatCompletion: %v", model, err)
+		}
+		return last()
+	}
+	if got := chat("haiku", `,"reasoning_effort":"low"`); !strings.Contains(got, `"budget_tokens":3000`) || !strings.Contains(got, `"max_tokens":9000`) {
+		t.Errorf("haiku body = %s, want the provider's budget and default", got)
+	}
+	got := chat("sonnet", `,"response_format":{"type":"json_schema","json_schema":{"name":"r","schema":{"type":"object"}}}`)
+	for _, want := range []string{`"max_tokens":777`, `"butter_structured_output"`, `"cache_control":{"type":"ephemeral","ttl":"1h"}`} {
+		if !strings.Contains(got, want) {
+			t.Errorf("sonnet body = %s, want %s", got, want)
+		}
+	}
+	if got := chat("auto", `,"tool_choice":"required","tools":[{"type":"function","function":{"name":"f"}}]`); !strings.Contains(got, `"tool_choice":{"type":"auto"}`) {
+		t.Errorf("auto body = %s, want tool_choice auto", got)
+	}
+	if !strings.Contains(logOut.String(), `forced_tool_choice \"auto\"`) {
+		t.Errorf("no forced_tool_choice log line:\n%s", logOut.String())
+	}
+}
+
 // The first token fetches run at once: each request waits for all of them,
 // so a serial startup sees one in flight and times out.
 func TestVertexFirstTokenFetchesConcurrent(t *testing.T) {

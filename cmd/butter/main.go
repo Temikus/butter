@@ -329,6 +329,9 @@ func registerOthers(registry *provider.Registry, providers map[string]config.Pro
 		if key := bedrockOnlyProviderKey(provCfg); key != "" && typ != "bedrock" && typ != "vertex" {
 			return fmt.Errorf("provider %q: %q is not supported", name, key) // vertex: newVertexProvider
 		}
+		if provCfg.DefaultMaxTokens != nil && typ != "vertex" {
+			return fmt.Errorf("provider %q: %q is not supported", name, "default_max_tokens")
+		}
 		switch typ {
 		case "openrouter":
 			registry.Register(openrouter.New(provCfg.BaseURL, httpClient))
@@ -399,7 +402,7 @@ func newVertexProvider(name string, provCfg config.ProviderConfig, httpClient *h
 	if len(provCfg.Keys) > 0 {
 		return nil, fmt.Errorf("vertex provider %q: keys are not supported; the service-account credential authenticates", name)
 	}
-	if key := bedrockOnlyProviderKey(provCfg); key != "" {
+	if key := bedrockOnlyProviderKey(provCfg); key != "" && key != "thinking_budgets" {
 		return nil, fmt.Errorf("vertex provider %q: %q is not supported", name, key)
 	}
 	if old := provCfg.DeprecatedKeysSet(); len(old) > 0 {
@@ -417,10 +420,6 @@ func newVertexProvider(name string, provCfg config.ProviderConfig, httpClient *h
 		}{
 			{"inference_profile", m.InferenceProfile != ""},
 			{"cache_control_mode", m.CacheControlMode != ""},
-			{"structured_output", m.StructuredOutput != ""},
-			{"cache_control_injection_points", m.CacheControlInjectionPoints != nil},
-			{"forced_tool_choice", m.ForcedToolChoice != ""},
-			{"request_injection_points", m.RequestInjectionPoints},
 		} {
 			if f.set {
 				return nil, fmt.Errorf("vertex provider %q: model %q: %q is not supported", name, alias, f.key)
@@ -433,12 +432,22 @@ func newVertexProvider(name string, provCfg config.ProviderConfig, httpClient *h
 		if err != nil {
 			return nil, fmt.Errorf("vertex provider %q: model %q: safety_settings: %w", name, alias, err)
 		}
+		points, err := injectionPoints(m.CacheControlInjectionPoints)
+		if err != nil {
+			return nil, fmt.Errorf("vertex provider %q: model %q: %w", name, alias, err)
+		}
+		// vertex.New refuses the Claude chat keys on another publisher.
 		models[alias] = vertex.ModelConfig{
-			ID:                 m.ID,
-			Region:             m.Region,
-			SafetySettings:     ms,
-			SafetySettingsMode: m.SafetySettingsMode,
-			DropParams:         m.DropParams,
+			ID:                          m.ID,
+			Region:                      m.Region,
+			SafetySettings:              ms,
+			SafetySettingsMode:          m.SafetySettingsMode,
+			DropParams:                  m.DropParams,
+			StructuredOutput:            m.StructuredOutput,
+			ForcedToolChoice:            m.ForcedToolChoice,
+			CacheControlInjectionPoints: points,
+			RequestInjectionPoints:      m.RequestInjectionPoints,
+			DefaultMaxTokens:            m.DefaultMaxTokens,
 		}
 	}
 	return vertex.New(vertex.Config{
@@ -453,6 +462,8 @@ func newVertexProvider(name string, provCfg config.ProviderConfig, httpClient *h
 		SafetySettingsMode:  provCfg.SafetySettingsMode,
 		DropParams:          provCfg.DropParams,
 		AllowUnlistedModels: provCfg.AllowUnlistedModels,
+		ThinkingBudgets:     provCfg.ThinkingBudgets,
+		DefaultMaxTokens:    provCfg.DefaultMaxTokens,
 		Logger:              logger,
 	}, httpClient)
 }
@@ -508,9 +519,12 @@ func newBedrockProvider(name string, provCfg config.ProviderConfig, httpClient *
 
 // bedrockModelConfig maps one alias, logging a warning per deprecated key.
 func bedrockModelConfig(name, alias string, m config.ModelConfig, logger *slog.Logger) (bedrock.ModelConfig, error) {
-	if m.SafetySettings != nil || m.SafetySettingsMode != "" {
+	if m.SafetySettings != nil || m.SafetySettingsMode != "" || m.DefaultMaxTokens != nil {
 		key := "safety_settings"
-		if m.SafetySettings == nil {
+		switch {
+		case m.DefaultMaxTokens != nil:
+			key = "default_max_tokens"
+		case m.SafetySettings == nil:
 			key = "safety_settings_mode"
 		}
 		return bedrock.ModelConfig{}, fmt.Errorf("bedrock provider %q: model %q: %q is not supported", name, alias, key)
@@ -561,8 +575,8 @@ func bedrockAWSOptions(name string, provCfg config.ProviderConfig, httpClient *h
 	return opts
 }
 
-// bedrockOnlyProviderKey returns the first Bedrock-only provider key set,
-// or "".
+// bedrockOnlyProviderKey returns the first Bedrock provider key set, or "".
+// Vertex also takes thinking_budgets.
 func bedrockOnlyProviderKey(provCfg config.ProviderConfig) string {
 	switch {
 	case provCfg.CacheControlMode != "":

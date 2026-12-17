@@ -163,11 +163,15 @@ type ProviderConfig struct {
 	// Bedrock only. Timeout, when set, gives Bedrock its own HTTP client
 	// with this idle timeout in place of server.write_timeout's. MaxAttempts
 	// is the AWS SDK's attempts per call (default 3), each of which
-	// retry_on may repeat. ThinkingBudgets overrides budget_tokens per
-	// reasoning_effort level for Claude older than 4.6.
-	Timeout         time.Duration  `yaml:"timeout,omitempty"`
-	MaxAttempts     *int           `yaml:"max_attempts,omitempty"`
+	// retry_on may repeat.
+	Timeout     time.Duration `yaml:"timeout,omitempty"`
+	MaxAttempts *int          `yaml:"max_attempts,omitempty"`
+	// Bedrock and Vertex: budget_tokens per reasoning_effort level for
+	// Claude older than 4.6.
 	ThinkingBudgets map[string]int `yaml:"thinking_budgets,omitempty"`
+	// Vertex only: max_tokens for Claude chat when the client sends none.
+	// An alias value wins; with neither, the model's maximum output.
+	DefaultMaxTokens *int `yaml:"default_max_tokens,omitempty"`
 
 	// Old Bedrock alias key names, parsed only to reject them here.
 	DeprecatedModelID    string   `yaml:"model_id,omitempty"`
@@ -203,16 +207,19 @@ type ModelConfig struct {
 	// InferenceProfile (Bedrock) is an inference profile ID or ARN, sent as
 	// the model ID in place of ID. The model family is still read from ID.
 	InferenceProfile string `yaml:"inference_profile,omitempty"`
-	// Bedrock only. CacheControlMode inherits the provider value;
-	// StructuredOutput ("native" | "tool") defaults by model family.
-	CacheControlMode            string                `yaml:"cache_control_mode,omitempty"`
+	// Bedrock only. CacheControlMode inherits the provider value.
+	CacheControlMode string `yaml:"cache_control_mode,omitempty"`
+	// Bedrock, and Vertex Claude aliases. StructuredOutput ("native" |
+	// "tool") defaults by model family.
 	StructuredOutput            string                `yaml:"structured_output,omitempty"`
 	CacheControlInjectionPoints []CacheInjectionPoint `yaml:"cache_control_injection_points,omitempty"`
 	// ForcedToolChoice ("native" | "auto") sends a forced tool_choice as
-	// Converse auto. RequestInjectionPoints lets a request body's
+	// auto. RequestInjectionPoints lets a request body's
 	// cache_control_injection_points replace the alias's.
 	ForcedToolChoice       string `yaml:"forced_tool_choice,omitempty"`
 	RequestInjectionPoints bool   `yaml:"request_injection_points,omitempty"`
+	// DefaultMaxTokens (Vertex Claude aliases) replaces the provider value.
+	DefaultMaxTokens *int `yaml:"default_max_tokens,omitempty"`
 
 	// Deprecated Bedrock key names; UseDeprecatedKeys moves them to the
 	// fields above.
@@ -222,7 +229,7 @@ type ModelConfig struct {
 }
 
 // CacheInjectionPoint is a cache marker butter adds to each chat request
-// for a Bedrock alias.
+// for a Bedrock alias or a Vertex Claude alias.
 type CacheInjectionPoint struct {
 	Location string `yaml:"location"`       // "message" | "tool_config"
 	Role     string `yaml:"role,omitempty"` // message points

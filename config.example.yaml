@@ -134,6 +134,8 @@ providers:
   #   # credentials_file: /etc/butter/team-a-sa.json   # or a file; set exactly one
   #   region: global                        # default location: global, us, eu or a region
   #   # keys, model_map and credential_mode: passthrough are not supported for vertex
+  #   # thinking_budgets: {low: 2000}       # Claude older than 4.6: budget_tokens per reasoning_effort level
+  #   # default_max_tokens: 16000           # Claude chat: max_tokens when the client sends none; an alias value wins
   #   models:
   #     gemini-flash-team-a:
   #       id: gemini-3.5-flash
@@ -143,6 +145,9 @@ providers:
   #     claude-sonnet-team-a:
   #       id: claude-sonnet-4-6             # or publisher/model, e.g. anthropic/claude-sonnet-4-6
   #       region: us-east5                  # per-alias location overrides the default
+  #       # default_max_tokens: 16000       # max_tokens when the client sends none (default: the model's maximum output); a client's own value is sent as is
+  #       # structured_output, forced_tool_choice, cache_control_injection_points and
+  #       # request_injection_points work as on Bedrock, on Claude aliases only
   #
   # vertex-fallbacks:                       # a second project serving the same aliases
   #   type: vertex

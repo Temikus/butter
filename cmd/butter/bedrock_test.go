@@ -652,6 +652,7 @@ func TestVertexRejectsBedrockAliasKeys(t *testing.T) {
 		"cache_control_injection_points": "[{location: tool_config}]",
 		"forced_tool_choice":             "auto",
 		"request_injection_points":       "true",
+		"default_max_tokens":             "100",
 	} {
 		t.Run(key, func(t *testing.T) {
 			_, err := loadProviders(t, `
@@ -680,7 +681,6 @@ func TestVertexRejectsBedrockProviderKeys(t *testing.T) {
 		"additional_drop_params": "[]",
 		"timeout":                "1s",
 		"max_attempts":           "2",
-		"thinking_budgets":       "{low: 2000}",
 	} {
 		t.Run(key, func(t *testing.T) {
 			_, err := loadProviders(t, `
@@ -693,6 +693,63 @@ func TestVertexRejectsBedrockProviderKeys(t *testing.T) {
 `)
 			if err == nil || !strings.Contains(err.Error(), `"vx"`) || !strings.Contains(err.Error(), `"`+key+`" is not supported`) {
 				t.Fatalf("error = %v, want it to name the provider and %q", err, key)
+			}
+		})
+	}
+}
+
+// A Claude alias keeps refusing the Bedrock keys that have no Vertex
+// meaning.
+func TestVertexClaudeAliasRejectsBedrockOnlyKeys(t *testing.T) {
+	ts := newTokenServer(t)
+	sa := writeFile(t, "sa.json", testSA(t, ts.URL))
+	for key, val := range map[string]string{
+		"inference_profile":  "p",
+		"cache_control_mode": "soft",
+	} {
+		t.Run(key, func(t *testing.T) {
+			_, err := loadProviders(t, `
+  vx:
+    type: vertex
+    project: test-project
+    credentials_file: `+sa+`
+    region: us-central1
+    models:
+      a: {id: claude-sonnet-4-6, `+key+`: `+val+`}
+`)
+			if err == nil || !strings.Contains(err.Error(), `model "a"`) || !strings.Contains(err.Error(), `"`+key+`" is not supported`) {
+				t.Fatalf("error = %v, want it to name the alias and %q", err, key)
+			}
+		})
+	}
+}
+
+// default_max_tokens is a Vertex key: elsewhere it is a startup error, at
+// provider level and on a Bedrock alias.
+func TestDefaultMaxTokensOnlyOnVertex(t *testing.T) {
+	bedrockEnv(t)
+	for name, yaml := range map[string]string{
+		"openai provider": `
+  openai:
+    keys: [{key: test}]
+    default_max_tokens: 100
+`,
+		"bedrock provider": `
+  bedrock:
+    region: us-east-1
+    default_max_tokens: 100
+`,
+		"bedrock alias": `
+  bedrock:
+    region: us-east-1
+    models:
+      a: {id: us.anthropic.claude-sonnet-5-5, default_max_tokens: 100}
+`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := loadProviders(t, yaml)
+			if err == nil || !strings.Contains(err.Error(), `"default_max_tokens" is not supported`) {
+				t.Fatalf("error = %v, want default_max_tokens refused", err)
 			}
 		})
 	}
