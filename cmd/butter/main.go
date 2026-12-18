@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -67,13 +68,11 @@ func main() { //nolint:gocyclo // composition root: wires config, providers, plu
 		os.Exit(1)
 	}
 
-	// Build provider registry.
-	registry := provider.NewRegistry()
-
+	// Startup builds providers the way every reload does.
 	httpClient := provider.NewHTTPClient(cfg.Server.WriteTimeout)
-
-	providerClosers, err := registerProviders(registry, cfg.Providers, httpClient, logger)
-	if err != nil {
+	providers := newProviderSet(httpClient, logger)
+	var registry *provider.Registry
+	if err := providers.apply(cfg.Providers, func(r *provider.Registry) { registry = r }); err != nil {
 		logger.Error("failed to configure providers", "error", err)
 		os.Exit(1)
 	}
@@ -219,10 +218,9 @@ func main() { //nolint:gocyclo // composition root: wires config, providers, plu
 
 	server := transport.NewServer(&cfg.Server, engine, logger, pluginChain, serverOpts...)
 
-	// Config hot-reload: poll for file changes and reload routing/keys atomically.
-	watcher := config.NewWatcher(*configPath, 5*time.Second, logger, func(newCfg *config.Config) {
-		engine.Reload(newCfg, registry)
-	})
+	// Config hot-reload: poll for file changes and swap providers, routing
+	// and keys atomically.
+	watcher := watchConfig(*configPath, 5*time.Second, logger, providers, engine)
 	watcher.Start()
 
 	// Graceful shutdown.
@@ -238,7 +236,13 @@ func main() { //nolint:gocyclo // composition root: wires config, providers, plu
 
 	<-ctx.Done()
 	logger.Info("shutting down...")
-	watcher.Stop()
+	// Stop waits for a reload in flight, up to 10s for a vertex token
+	// fetch, so it runs beside the drain. Providers close after it returns.
+	watcherStopped := make(chan struct{})
+	go func() {
+		watcher.Stop()
+		close(watcherStopped)
+	}()
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -253,49 +257,118 @@ func main() { //nolint:gocyclo // composition root: wires config, providers, plu
 	}
 
 	pluginMgr.CloseAll()
-	for _, c := range providerClosers {
-		_ = c.Close()
-	}
+	<-watcherStopped
+	providers.close()
 	fmt.Println("butter stopped")
 }
 
-// registerProviders builds every configured provider. It returns the ones
-// holding background work, for Close at shutdown. On error it registers no
-// vertex provider and has closed the ones it built.
-func registerProviders(registry *provider.Registry, providers map[string]config.ProviderConfig, httpClient *http.Client, logger *slog.Logger) ([]io.Closer, error) {
+// providerSet holds the running providers, each with the entry it was
+// built from. Startup and every reload go through apply. It is not safe
+// for concurrent use: the watcher runs one reload at a time.
+type providerSet struct {
+	httpClient *http.Client
+	logger     *slog.Logger
+	running    map[string]builtProvider
+}
+
+// builtProvider is a running provider and its entry without Keys: the
+// engine holds the keys, so a key edit does not rebuild the provider.
+type builtProvider struct {
+	p   provider.Provider
+	cfg config.ProviderConfig
+}
+
+func newProviderSet(httpClient *http.Client, logger *slog.Logger) *providerSet {
+	return &providerSet{httpClient: httpClient, logger: logger}
+}
+
+// apply checks every entry and builds the new and changed ones; an
+// unchanged entry keeps its running provider. On success it passes the new
+// registry to commit, then closes the providers it replaced or dropped. On
+// error it closes what it built and changes nothing.
+func (s *providerSet) apply(providers map[string]config.ProviderConfig, commit func(*provider.Registry)) error {
+	next := make(map[string]builtProvider, len(providers))
 	// vertex.New waits up to 10s for a first token, so start every vertex
 	// build now and wait once, after the other providers.
-	waitVertex := startVertexBuilds(providers, httpClient, logger)
-	errs := []error{registerOthers(registry, providers, httpClient, logger)}
-	builds := waitVertex()
-	closers := make([]io.Closer, 0, len(builds))
-	for _, b := range builds {
-		if b.err != nil {
+	waitVertex := s.startVertexBuilds(providers)
+	errs := []error{s.buildOthers(providers, next)}
+	var built []io.Closer
+	for _, b := range waitVertex() {
+		switch {
+		case b.err != nil:
 			errs = append(errs, b.err)
-			continue
+		case b.p != nil:
+			built = append(built, b.p)
+			next[b.name] = builtProvider{p: b.p, cfg: b.cfg}
+		default:
+			next[b.name] = s.running[b.name]
 		}
-		closers = append(closers, b.p)
 	}
 	if err := errors.Join(errs...); err != nil {
-		for _, c := range closers {
+		for _, c := range built {
 			_ = c.Close()
 		}
-		return nil, err
+		return err
 	}
-	for _, b := range builds {
-		registry.Register(b.p)
+	reg := provider.NewRegistry()
+	for _, b := range next {
+		reg.Register(b.p)
 	}
-	return closers, nil
+	commit(reg)
+	old := s.running
+	s.running = next
+	for name, b := range old {
+		if n, ok := next[name]; ok && n.p == b.p {
+			continue
+		}
+		if c, ok := b.p.(io.Closer); ok {
+			_ = c.Close()
+		}
+	}
+	return nil
+}
+
+// close stops the running providers that hold background work.
+func (s *providerSet) close() {
+	for _, b := range s.running {
+		if c, ok := b.p.(io.Closer); ok {
+			_ = c.Close()
+		}
+	}
+}
+
+// kept returns the running provider for name when its entry equals cfg.
+// reflect.DeepEqual counts nil and empty as different. That rebuilds only
+// when the file changed, and safety_settings needs the difference.
+func (s *providerSet) kept(name string, cfg config.ProviderConfig) (builtProvider, bool) {
+	cur, ok := s.running[name]
+	return cur, ok && reflect.DeepEqual(cur.cfg, cfg)
+}
+
+// entryOf is the part of an entry a provider is built from.
+func entryOf(provCfg config.ProviderConfig) config.ProviderConfig {
+	provCfg.Keys = nil
+	return provCfg
+}
+
+// watchConfig applies each new version of the config file at path:
+// providers through set, then routing, keys and providers in one engine swap.
+func watchConfig(path string, interval time.Duration, logger *slog.Logger, set *providerSet, engine *proxy.Engine) *config.Watcher {
+	return config.NewWatcher(path, interval, logger, func(newCfg *config.Config) error {
+		return set.apply(newCfg.Providers, func(reg *provider.Registry) { engine.Reload(newCfg, reg) })
+	})
 }
 
 type vertexBuild struct {
-	p   *vertex.Provider
-	err error
+	name string
+	cfg  config.ProviderConfig
+	p    *vertex.Provider // nil when the running provider is kept
+	err  error
 }
 
-// startVertexBuilds runs newVertexProvider for every vertex entry at once.
-// The returned func waits for all of them and gives results in name order.
-func startVertexBuilds(providers map[string]config.ProviderConfig, httpClient *http.Client, logger *slog.Logger) func() []vertexBuild {
+// startVertexBuilds checks every vertex entry at once and builds the new
+// and changed ones. The returned func waits and gives results in name order.
+func (s *providerSet) startVertexBuilds(providers map[string]config.ProviderConfig) func() []vertexBuild {
 	var names []string
 	for name, provCfg := range providers {
 		if providerType(name, provCfg) == "vertex" {
@@ -307,8 +380,18 @@ func startVertexBuilds(providers map[string]config.ProviderConfig, httpClient *h
 	var wg sync.WaitGroup
 	for i, name := range names {
 		provCfg := providers[name]
+		builds[i].name, builds[i].cfg = name, entryOf(provCfg)
+		_, keep := s.kept(name, builds[i].cfg)
 		wg.Go(func() {
-			builds[i].p, builds[i].err = newVertexProvider(name, provCfg, httpClient, logger)
+			vc, err := vertexConfig(name, provCfg, s.logger)
+			switch {
+			case err != nil:
+			case keep:
+				err = checkVertex(vc)
+			default:
+				builds[i].p, err = vertex.New(vc, s.httpClient)
+			}
+			builds[i].err = err
 		})
 	}
 	return func() []vertexBuild {
@@ -317,60 +400,99 @@ func startVertexBuilds(providers map[string]config.ProviderConfig, httpClient *h
 	}
 }
 
-// registerOthers registers every provider but vertex, which
-// startVertexBuilds builds.
-func registerOthers(registry *provider.Registry, providers map[string]config.ProviderConfig, httpClient *http.Client, logger *slog.Logger) error { //nolint:gocyclo // one case per provider type
+// noFetch fails every request at once.
+type noFetch struct{}
+
+func (noFetch) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errors.New("check only: no token fetch")
+}
+
+// checkVertex runs vertex.New's checks, credentials included, for an entry
+// whose running provider is kept. Its token request fails at once, so no
+// token is fetched, and the provider is closed.
+func checkVertex(vc vertex.Config) error {
+	vc.Logger = slog.New(slog.DiscardHandler)
+	p, err := vertex.New(vc, &http.Client{Transport: noFetch{}})
+	if err != nil {
+		return err
+	}
+	return p.Close()
+}
+
+// buildOthers builds every entry but vertex into next. These builds are
+// cheap and run every check, so unchanged entries are built too, and then
+// keep their running provider.
+func (s *providerSet) buildOthers(providers map[string]config.ProviderConfig, next map[string]builtProvider) error {
 	for name, provCfg := range providers {
-		typ := providerType(name, provCfg)
-		// These providers report a fixed Name(), which is their registry key.
-		if fixedNameProviders[typ] && name != typ {
-			return fmt.Errorf("provider %q: type %q must be named %q", name, typ, typ)
+		p, err := newOtherProvider(name, provCfg, s.httpClient, s.logger)
+		if err != nil {
+			return err
 		}
-		if key := bedrockOnlyProviderKey(provCfg); key != "" && typ != "bedrock" && typ != "vertex" {
-			return fmt.Errorf("provider %q: %q is not supported", name, key) // vertex: newVertexProvider
+		if p == nil {
+			continue
 		}
-		if provCfg.DefaultMaxTokens != nil && typ != "vertex" {
-			return fmt.Errorf("provider %q: %q is not supported", name, "default_max_tokens")
+		cfg := entryOf(provCfg)
+		if cur, ok := s.kept(name, cfg); ok {
+			next[name] = cur
+			continue
 		}
-		switch typ {
-		case "openrouter":
-			registry.Register(openrouter.New(provCfg.BaseURL, httpClient))
-		case "openai":
-			registry.Register(openai.New(provCfg.BaseURL, httpClient))
-		case "anthropic":
-			registry.Register(anthropic.New(provCfg.BaseURL, httpClient))
-		case "groq":
-			registry.Register(groq.New(provCfg.BaseURL, httpClient))
-		case "mistral":
-			registry.Register(mistral.New(provCfg.BaseURL, httpClient))
-		case "together":
-			registry.Register(together.New(provCfg.BaseURL, httpClient))
-		case "fireworks":
-			registry.Register(fireworks.New(provCfg.BaseURL, httpClient))
-		case "gemini":
-			registry.Register(gemini.New(provCfg.BaseURL, httpClient))
-		case "perplexity":
-			registry.Register(perplexity.New(provCfg.BaseURL, httpClient))
-		case "bedrock":
-			p, err := newBedrockProvider(name, provCfg, httpClient, logger)
-			if err != nil {
-				return err
-			}
-			registry.Register(p)
-		case "azureopenai":
-			if provCfg.APIVersion == "" {
-				return fmt.Errorf("provider %q: azureopenai requires api_version", name)
-			}
-			registry.Register(azureopenai.New(name, provCfg.BaseURL, provCfg.APIVersion, httpClient))
-		case "vertex": // built by startVertexBuilds
-		default:
-			if provCfg.Type != "" {
-				return fmt.Errorf("provider %q: unknown type %q", name, provCfg.Type)
-			}
-			logger.Warn("unknown provider, skipping", "provider", name)
-		}
+		next[name] = builtProvider{p: p, cfg: cfg}
 	}
 	return nil
+}
+
+// newOtherProvider builds any provider but vertex, which startVertexBuilds
+// builds. It returns nil for vertex and for an unknown name with no type.
+func newOtherProvider(name string, provCfg config.ProviderConfig, httpClient *http.Client, logger *slog.Logger) (provider.Provider, error) { //nolint:gocyclo // one case per provider type
+	typ := providerType(name, provCfg)
+	// These providers report a fixed Name(), which is their registry key.
+	if fixedNameProviders[typ] && name != typ {
+		return nil, fmt.Errorf("provider %q: type %q must be named %q", name, typ, typ)
+	}
+	if key := bedrockOnlyProviderKey(provCfg); key != "" && typ != "bedrock" && typ != "vertex" {
+		return nil, fmt.Errorf("provider %q: %q is not supported", name, key) // vertex: vertexConfig
+	}
+	if provCfg.DefaultMaxTokens != nil && typ != "vertex" {
+		return nil, fmt.Errorf("provider %q: %q is not supported", name, "default_max_tokens")
+	}
+	switch typ {
+	case "openrouter":
+		return openrouter.New(provCfg.BaseURL, httpClient), nil
+	case "openai":
+		return openai.New(provCfg.BaseURL, httpClient), nil
+	case "anthropic":
+		return anthropic.New(provCfg.BaseURL, httpClient), nil
+	case "groq":
+		return groq.New(provCfg.BaseURL, httpClient), nil
+	case "mistral":
+		return mistral.New(provCfg.BaseURL, httpClient), nil
+	case "together":
+		return together.New(provCfg.BaseURL, httpClient), nil
+	case "fireworks":
+		return fireworks.New(provCfg.BaseURL, httpClient), nil
+	case "gemini":
+		return gemini.New(provCfg.BaseURL, httpClient), nil
+	case "perplexity":
+		return perplexity.New(provCfg.BaseURL, httpClient), nil
+	case "bedrock":
+		p, err := newBedrockProvider(name, provCfg, httpClient, logger)
+		if err != nil {
+			return nil, err
+		}
+		return p, nil
+	case "azureopenai":
+		if provCfg.APIVersion == "" {
+			return nil, fmt.Errorf("provider %q: azureopenai requires api_version", name)
+		}
+		return azureopenai.New(name, provCfg.BaseURL, provCfg.APIVersion, httpClient), nil
+	case "vertex": // built by startVertexBuilds
+		return nil, nil
+	}
+	if provCfg.Type != "" {
+		return nil, fmt.Errorf("provider %q: unknown type %q", name, provCfg.Type)
+	}
+	logger.Warn("unknown provider, skipping", "provider", name)
+	return nil, nil
 }
 
 var fixedNameProviders = map[string]bool{
@@ -390,27 +512,28 @@ func providerType(name string, provCfg config.ProviderConfig) string {
 	return name
 }
 
-// newVertexProvider maps a config entry to vertex.Config. vertex.New checks
-// the rest and fetches the first token (up to 10s; a failure is logged).
-func newVertexProvider(name string, provCfg config.ProviderConfig, httpClient *http.Client, logger *slog.Logger) (*vertex.Provider, error) {
+// vertexConfig checks a config entry and maps it to vertex.Config.
+// vertex.New checks the rest and fetches the first token (up to 10s; a
+// failure is logged).
+func vertexConfig(name string, provCfg config.ProviderConfig, logger *slog.Logger) (vertex.Config, error) {
 	if len(provCfg.ModelMap) > 0 {
-		return nil, fmt.Errorf("vertex provider %q: model_map is not supported; list aliases under models", name)
+		return vertex.Config{}, fmt.Errorf("vertex provider %q: model_map is not supported; list aliases under models", name)
 	}
 	if provCfg.CredentialMode == "passthrough" {
-		return nil, fmt.Errorf("vertex provider %q: credential_mode passthrough is not supported", name)
+		return vertex.Config{}, fmt.Errorf("vertex provider %q: credential_mode passthrough is not supported", name)
 	}
 	if len(provCfg.Keys) > 0 {
-		return nil, fmt.Errorf("vertex provider %q: keys are not supported; the service-account credential authenticates", name)
+		return vertex.Config{}, fmt.Errorf("vertex provider %q: keys are not supported; the service-account credential authenticates", name)
 	}
 	if key := bedrockOnlyProviderKey(provCfg); key != "" && key != "thinking_budgets" {
-		return nil, fmt.Errorf("vertex provider %q: %q is not supported", name, key)
+		return vertex.Config{}, fmt.Errorf("vertex provider %q: %q is not supported", name, key)
 	}
 	if old := provCfg.DeprecatedKeysSet(); len(old) > 0 {
-		return nil, fmt.Errorf("vertex provider %q: %q is not supported", name, old[0].Old)
+		return vertex.Config{}, fmt.Errorf("vertex provider %q: %q is not supported", name, old[0].Old)
 	}
 	safety, err := safetyJSON(provCfg.SafetySettings)
 	if err != nil {
-		return nil, fmt.Errorf("vertex provider %q: safety_settings: %w", name, err)
+		return vertex.Config{}, fmt.Errorf("vertex provider %q: safety_settings: %w", name, err)
 	}
 	models := make(map[string]vertex.ModelConfig, len(provCfg.Models))
 	for alias, m := range provCfg.Models {
@@ -422,19 +545,19 @@ func newVertexProvider(name string, provCfg config.ProviderConfig, httpClient *h
 			{"cache_control_mode", m.CacheControlMode != ""},
 		} {
 			if f.set {
-				return nil, fmt.Errorf("vertex provider %q: model %q: %q is not supported", name, alias, f.key)
+				return vertex.Config{}, fmt.Errorf("vertex provider %q: model %q: %q is not supported", name, alias, f.key)
 			}
 		}
 		if old := m.DeprecatedKeysSet(); len(old) > 0 {
-			return nil, fmt.Errorf("vertex provider %q: model %q: %q is not supported", name, alias, old[0])
+			return vertex.Config{}, fmt.Errorf("vertex provider %q: model %q: %q is not supported", name, alias, old[0])
 		}
 		ms, err := safetyJSON(m.SafetySettings)
 		if err != nil {
-			return nil, fmt.Errorf("vertex provider %q: model %q: safety_settings: %w", name, alias, err)
+			return vertex.Config{}, fmt.Errorf("vertex provider %q: model %q: safety_settings: %w", name, alias, err)
 		}
 		points, err := injectionPoints(m.CacheControlInjectionPoints)
 		if err != nil {
-			return nil, fmt.Errorf("vertex provider %q: model %q: %w", name, alias, err)
+			return vertex.Config{}, fmt.Errorf("vertex provider %q: model %q: %w", name, alias, err)
 		}
 		// vertex.New refuses the Claude chat keys on another publisher.
 		models[alias] = vertex.ModelConfig{
@@ -450,7 +573,7 @@ func newVertexProvider(name string, provCfg config.ProviderConfig, httpClient *h
 			DefaultMaxTokens:            m.DefaultMaxTokens,
 		}
 	}
-	return vertex.New(vertex.Config{
+	return vertex.Config{
 		Name:                name,
 		Project:             provCfg.Project,
 		CredentialsEnv:      provCfg.CredentialsEnv,
@@ -465,7 +588,7 @@ func newVertexProvider(name string, provCfg config.ProviderConfig, httpClient *h
 		ThinkingBudgets:     provCfg.ThinkingBudgets,
 		DefaultMaxTokens:    provCfg.DefaultMaxTokens,
 		Logger:              logger,
-	}, httpClient)
+	}, nil
 }
 
 // newBedrockProvider maps a config entry to bedrock.Config, moving the

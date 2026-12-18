@@ -9,11 +9,13 @@ import (
 
 // Watcher polls a YAML config file for changes and calls onChange whenever
 // the file is updated and parses successfully. Change detection uses mtime
-// polling — no external dependencies are required.
+// polling — no external dependencies are required. Each file version is
+// tried once: a version that fails to load or apply is logged once and is
+// not tried again until the file changes.
 type Watcher struct {
 	path     string
 	interval time.Duration
-	onChange func(*Config)
+	onChange func(*Config) error
 	logger   *slog.Logger
 	stop     chan struct{}
 	done     chan struct{} // closed when loop returns
@@ -26,9 +28,10 @@ type Watcher struct {
 
 // NewWatcher creates a watcher for the given config file path.
 // onChange is called on the watcher's goroutine whenever the file changes
-// and the new config parses without error. It must not call Stop: Stop
-// waits for onChange to return, so that would deadlock.
-func NewWatcher(path string, interval time.Duration, logger *slog.Logger, onChange func(*Config)) *Watcher {
+// and the new config parses without error. An error from onChange means the
+// config was not applied. onChange must not call Stop: Stop waits for
+// onChange to return, so that would deadlock.
+func NewWatcher(path string, interval time.Duration, logger *slog.Logger, onChange func(*Config) error) *Watcher {
 	return &Watcher{
 		path:     path,
 		interval: interval,
@@ -95,6 +98,7 @@ func (w *Watcher) check() {
 	}
 	cfg, err := Load(w.path)
 	if err != nil {
+		w.lastMod = info.ModTime()
 		w.logger.Error("config watcher: reload failed, keeping current config",
 			"path", w.path, "error", err)
 		return
@@ -107,6 +111,10 @@ func (w *Watcher) check() {
 	default:
 	}
 	w.lastMod = info.ModTime()
+	if err := w.onChange(cfg); err != nil {
+		w.logger.Error("config watcher: reload failed, keeping current config",
+			"path", w.path, "error", err)
+		return
+	}
 	w.logger.Info("config reloaded", "path", w.path)
-	w.onChange(cfg)
 }

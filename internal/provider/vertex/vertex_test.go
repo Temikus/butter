@@ -426,3 +426,23 @@ func waitFor(t testing.TB, cond func() bool) {
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+// A config reload closes a replaced provider while its requests may still
+// run, so a closed provider must keep serving with its cached token.
+func TestClosedProviderServesWithCachedToken(t *testing.T) {
+	up := newChatUpstream(t, http.StatusOK, "application/json", fixture(t, "gemini-stop.json"))
+	p := geminiProvider(t, up, nil)
+	if err := p.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := p.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	if _, err := p.ChatCompletion(context.Background(), chatReq("gemini-flash", `{"model":"gemini-flash","messages":[]}`)); err != nil {
+		t.Fatalf("ChatCompletion after Close: %v", err)
+	}
+	r, _ := up.last(t)
+	if got := r.Header.Get("Authorization"); got != "Bearer tok-1" {
+		t.Errorf("Authorization = %q, want the cached token", got)
+	}
+}

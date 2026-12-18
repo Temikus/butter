@@ -1,9 +1,12 @@
 package config
 
 import (
+	"errors"
 	"io"
 	"log/slog"
 	"os"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -80,8 +83,9 @@ func TestWatcherCallsOnChangeWhenFileModified(t *testing.T) {
 	path := writeTempConfig(t, minimalConfig)
 
 	changed := make(chan *Config, 1)
-	w := NewWatcher(path, 10*time.Millisecond, newDiscardLogger(), func(cfg *Config) {
+	w := NewWatcher(path, 10*time.Millisecond, newDiscardLogger(), func(cfg *Config) error {
 		changed <- cfg
+		return nil
 	})
 	w.Start()
 	defer w.Stop()
@@ -111,8 +115,9 @@ func TestWatcherDoesNotCallOnChangeWhenFileUnchanged(t *testing.T) {
 	path := writeTempConfig(t, minimalConfig)
 
 	var calls atomic.Int32
-	w := NewWatcher(path, 10*time.Millisecond, newDiscardLogger(), func(_ *Config) {
+	w := NewWatcher(path, 10*time.Millisecond, newDiscardLogger(), func(_ *Config) error {
 		calls.Add(1)
+		return nil
 	})
 	w.Start()
 	defer w.Stop()
@@ -129,8 +134,9 @@ func TestWatcherSkipsReloadOnInvalidConfig(t *testing.T) {
 	path := writeTempConfig(t, minimalConfig)
 
 	var calls atomic.Int32
-	w := NewWatcher(path, 10*time.Millisecond, newDiscardLogger(), func(_ *Config) {
+	w := NewWatcher(path, 10*time.Millisecond, newDiscardLogger(), func(_ *Config) error {
 		calls.Add(1)
+		return nil
 	})
 	w.Start()
 	defer w.Stop()
@@ -151,8 +157,9 @@ func TestWatcherStopHaltsPolling(t *testing.T) {
 	path := writeTempConfig(t, minimalConfig)
 
 	var calls atomic.Int32
-	w := NewWatcher(path, 10*time.Millisecond, newDiscardLogger(), func(_ *Config) {
+	w := NewWatcher(path, 10*time.Millisecond, newDiscardLogger(), func(_ *Config) error {
 		calls.Add(1)
+		return nil
 	})
 	w.Start()
 
@@ -170,7 +177,7 @@ func TestWatcherStopHaltsPolling(t *testing.T) {
 
 func TestWatcherStopIdempotent(t *testing.T) {
 	path := writeTempConfig(t, minimalConfig)
-	w := NewWatcher(path, 10*time.Millisecond, newDiscardLogger(), func(_ *Config) {})
+	w := NewWatcher(path, 10*time.Millisecond, newDiscardLogger(), func(_ *Config) error { return nil })
 	w.Start()
 	// Multiple Stop calls must not panic.
 	w.Stop()
@@ -193,10 +200,11 @@ func TestWatcherStopWaitsForInFlightOnChange(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	var finished atomic.Bool
-	w := NewWatcher(path, 10*time.Millisecond, newDiscardLogger(), func(_ *Config) {
+	w := NewWatcher(path, 10*time.Millisecond, newDiscardLogger(), func(_ *Config) error {
 		close(entered)
 		<-release
 		finished.Store(true)
+		return nil
 	})
 	w.Start()
 	triggerReload(t, path)
@@ -231,8 +239,131 @@ func TestWatcherStopWaitsForInFlightOnChange(t *testing.T) {
 
 func TestWatcherStopWithoutStart(t *testing.T) {
 	path := writeTempConfig(t, minimalConfig)
-	w := NewWatcher(path, 10*time.Millisecond, newDiscardLogger(), func(_ *Config) {})
+	w := NewWatcher(path, 10*time.Millisecond, newDiscardLogger(), func(_ *Config) error { return nil })
 	// No loop runs, so Stop must not wait for one.
 	w.Stop()
 	w.Stop()
+}
+
+// countLines counts log lines that contain sub.
+type countLines struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (c *countLines) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.lines = append(c.lines, string(p))
+	return len(p), nil
+}
+
+func (c *countLines) count(sub string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := 0
+	for _, l := range c.lines {
+		if strings.Contains(l, sub) {
+			n++
+		}
+	}
+	return n
+}
+
+// bumpMtime gives path a later mtime than any earlier call in the test.
+func bumpMtime(t *testing.T, path string, n int) {
+	t.Helper()
+	future := time.Now().Add(time.Duration(n) * 2 * time.Second)
+	if err := os.Chtimes(path, future, future); err != nil {
+		t.Fatalf("chtimes: %v", err)
+	}
+}
+
+func TestWatcherFailedApplyTriedOncePerVersion(t *testing.T) {
+	path := writeTempConfig(t, minimalConfig)
+	logs := &countLines{}
+	var calls atomic.Int32
+	fail := atomic.Bool{}
+	fail.Store(true)
+	w := NewWatcher(path, time.Hour, slog.New(slog.NewTextHandler(logs, nil)), func(_ *Config) error {
+		calls.Add(1)
+		if fail.Load() {
+			return errors.New("provider rejected")
+		}
+		return nil
+	})
+
+	atomicWriteFile(t, path, minimalConfigAlt)
+	bumpMtime(t, path, 1)
+	for range 5 {
+		w.check()
+	}
+	if got := calls.Load(); got != 1 {
+		t.Errorf("onChange calls = %d, want 1 for one file version", got)
+	}
+	if got := logs.count("keeping current config"); got != 1 {
+		t.Errorf(`"keeping current config" lines = %d, want 1`, got)
+	}
+	if got := logs.count("provider rejected"); got != 1 {
+		t.Errorf("error lines = %d, want 1", got)
+	}
+	if got := logs.count("config reloaded"); got != 0 {
+		t.Errorf(`"config reloaded" lines = %d, want 0`, got)
+	}
+
+	// A new file version is tried again.
+	fail.Store(false)
+	bumpMtime(t, path, 2)
+	w.check()
+	if got := calls.Load(); got != 2 {
+		t.Errorf("onChange calls = %d, want 2 after the file changed", got)
+	}
+	if got := logs.count("config reloaded"); got != 1 {
+		t.Errorf(`"config reloaded" lines = %d, want 1`, got)
+	}
+}
+
+func TestWatcherLoadErrorTriedOncePerVersion(t *testing.T) {
+	path := writeTempConfig(t, minimalConfig)
+	logs := &countLines{}
+	var calls atomic.Int32
+	w := NewWatcher(path, time.Hour, slog.New(slog.NewTextHandler(logs, nil)), func(_ *Config) error {
+		calls.Add(1)
+		return nil
+	})
+
+	atomicWriteFile(t, path, "key: [unclosed bracket")
+	bumpMtime(t, path, 1)
+	for range 5 {
+		w.check()
+	}
+	if got := logs.count("keeping current config"); got != 1 {
+		t.Errorf(`"keeping current config" lines = %d, want 1`, got)
+	}
+	if got := calls.Load(); got != 0 {
+		t.Errorf("onChange calls = %d, want 0", got)
+	}
+
+	atomicWriteFile(t, path, minimalConfigAlt)
+	bumpMtime(t, path, 2)
+	w.check()
+	if got := calls.Load(); got != 1 {
+		t.Errorf("onChange calls = %d, want 1 after the file was fixed", got)
+	}
+}
+
+func TestWatcherLogsReloadedAfterApply(t *testing.T) {
+	path := writeTempConfig(t, minimalConfig)
+	logs := &countLines{}
+	w := NewWatcher(path, time.Hour, slog.New(slog.NewTextHandler(logs, nil)), func(_ *Config) error {
+		if n := logs.count("config reloaded"); n != 0 {
+			t.Errorf(`"config reloaded" logged before onChange returned (%d lines)`, n)
+		}
+		return nil
+	})
+	triggerReload(t, path)
+	w.check()
+	if got := logs.count("config reloaded"); got != 1 {
+		t.Errorf(`"config reloaded" lines = %d, want 1`, got)
+	}
 }
