@@ -134,7 +134,9 @@ func startReload(t *testing.T, yaml string) *reloadHarness {
 	return h
 }
 
-// write replaces the config file with a later mtime.
+// write replaces the config file with a later mtime. The mtime is set
+// before the rename: the watcher must see each version with one mtime, or
+// it loads the same file twice.
 func (h *reloadHarness) write(yaml string) {
 	h.t.Helper()
 	h.version++
@@ -142,11 +144,11 @@ func (h *reloadHarness) write(yaml string) {
 	if err := os.WriteFile(tmp, []byte(yaml), 0o600); err != nil {
 		h.t.Fatal(err)
 	}
-	if err := os.Rename(tmp, h.path); err != nil {
+	mt := time.Now().Add(time.Duration(h.version) * 2 * time.Second)
+	if err := os.Chtimes(tmp, mt, mt); err != nil {
 		h.t.Fatal(err)
 	}
-	mt := time.Now().Add(time.Duration(h.version) * 2 * time.Second)
-	if err := os.Chtimes(h.path, mt, mt); err != nil {
+	if err := os.Rename(tmp, h.path); err != nil {
 		h.t.Fatal(err)
 	}
 }
@@ -454,6 +456,9 @@ func TestReloadStopsOldRefreshers(t *testing.T) {
 	twoRefreshes("two refreshes after the rejected reload")
 	if got := tsC.hits.Load(); got != hitsC {
 		t.Errorf("rejected provider fetched %d tokens after the reload", got-hitsC)
+	}
+	if n := h.logs.count("keeping current config"); n != 1 {
+		t.Errorf(`"keeping current config" lines = %d, want 1`, n)
 	}
 }
 
