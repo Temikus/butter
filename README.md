@@ -159,8 +159,8 @@ plugins:
 
 Butter checks the config file's modification time every 5 s. When it changes, Butter loads the file and runs the startup checks on the provider entries, changed or not. Any failure rejects the whole reload, and the log names the cause. If all pass, routing, keys and providers switch in one step:
 
-- A changed provider entry is rebuilt with its new settings, such as `base_url`, `region`, `models:`, credentials or `timeout`. An added provider starts serving. A removed one stops: new requests to it get `provider "<name>" not found`.
-- With `cache` enabled, a reload does not clear the response cache. Cache keys hold the provider name, not its settings, so a repeated request to a rebuilt provider can get the old provider's cached answer until `cache.ttl` expires (default 5m) ([#208](https://github.com/Temikus/butter/issues/208)).
+- A changed provider entry is rebuilt with its new settings, such as `base_url`, `region`, `models:`, credentials or `timeout`. An added provider starts serving. A removed one stops: a new request to it gets `provider "<name>" not found`, unless the response cache answers it (next point).
+- With `cache` enabled, a reload does not clear the response cache. Cache keys hold the provider name, not its settings, and Butter checks the cache before it looks up the provider. So a repeated request still routed to a rebuilt or removed provider can get the cached answer until `cache.ttl` expires (default 5m) ([#208](https://github.com/Temikus/butter/issues/208)).
 - An entry that did not change keeps its running provider. An edit to `keys:` alone swaps the keys and rebuilds nothing. A change outside the file that Butter reads only when it builds the provider, such as an AWS profile, applies only when its entry is edited or Butter restarts. A rotated Vertex key file is re-read on token refresh, see [Credentials](#credentials).
 - Requests already running finish on the provider they started on.
 - A changed or added Vertex entry fetches its first token before the reload applies, which takes at most 10 s. If the fetch fails, the reload still applies, and that provider returns 503 until a fetch works, as after startup.
