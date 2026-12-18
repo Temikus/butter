@@ -274,8 +274,21 @@ type providerSet struct {
 // builtProvider is a running provider and its entry without Keys: the
 // engine holds the keys, so a key edit does not rebuild the provider.
 type builtProvider struct {
-	p   provider.Provider
-	cfg config.ProviderConfig
+	p      provider.Provider
+	cfg    config.ProviderConfig
+	client *http.Client // the provider's own client; nil for the shared one
+}
+
+// release stops b's background work and closes its own client's idle
+// connections. Requests still running finish; a connection they return to
+// the pool afterwards closes after IdleConnTimeout.
+func (b builtProvider) release() {
+	if c, ok := b.p.(io.Closer); ok {
+		_ = c.Close()
+	}
+	if b.client != nil {
+		b.client.CloseIdleConnections()
+	}
 }
 
 func newProviderSet(httpClient *http.Client, logger *slog.Logger) *providerSet {
@@ -284,29 +297,29 @@ func newProviderSet(httpClient *http.Client, logger *slog.Logger) *providerSet {
 
 // apply checks every entry and builds the new and changed ones; an
 // unchanged entry keeps its running provider. On success it passes the new
-// registry to commit, then closes the providers it replaced or dropped. On
-// error it closes what it built and changes nothing.
+// registry to commit, then releases the providers it replaced or dropped.
+// On error it releases what it built and changes nothing.
 func (s *providerSet) apply(providers map[string]config.ProviderConfig, commit func(*provider.Registry)) error {
 	next := make(map[string]builtProvider, len(providers))
 	// vertex.New waits up to 10s for a first token, so start every vertex
 	// build now and wait once, after the other providers.
 	waitVertex := s.startVertexBuilds(providers)
 	errs := []error{s.buildOthers(providers, next)}
-	var built []io.Closer
 	for _, b := range waitVertex() {
 		switch {
 		case b.err != nil:
 			errs = append(errs, b.err)
 		case b.p != nil:
-			built = append(built, b.p)
 			next[b.name] = builtProvider{p: b.p, cfg: b.cfg}
 		default:
 			next[b.name] = s.running[b.name]
 		}
 	}
 	if err := errors.Join(errs...); err != nil {
-		for _, c := range built {
-			_ = c.Close()
+		for name, b := range next {
+			if b.p != s.running[name].p {
+				b.release()
+			}
 		}
 		return err
 	}
@@ -318,22 +331,17 @@ func (s *providerSet) apply(providers map[string]config.ProviderConfig, commit f
 	old := s.running
 	s.running = next
 	for name, b := range old {
-		if n, ok := next[name]; ok && n.p == b.p {
-			continue
-		}
-		if c, ok := b.p.(io.Closer); ok {
-			_ = c.Close()
+		if next[name].p != b.p {
+			b.release()
 		}
 	}
 	return nil
 }
 
-// close stops the running providers that hold background work.
+// close releases every running provider.
 func (s *providerSet) close() {
 	for _, b := range s.running {
-		if c, ok := b.p.(io.Closer); ok {
-			_ = c.Close()
-		}
+		b.release()
 	}
 }
 
@@ -420,79 +428,86 @@ func checkVertex(vc vertex.Config) error {
 }
 
 // buildOthers builds every entry but vertex into next. These builds are
-// cheap and run every check, so unchanged entries are built too, and then
-// keep their running provider.
+// cheap and run every check, so unchanged entries are built too; such a
+// build is released and the entry keeps its running provider.
 func (s *providerSet) buildOthers(providers map[string]config.ProviderConfig, next map[string]builtProvider) error {
 	for name, provCfg := range providers {
-		p, err := newOtherProvider(name, provCfg, s.httpClient, s.logger)
+		b, err := newOtherProvider(name, provCfg, s.httpClient, s.logger)
 		if err != nil {
 			return err
 		}
-		if p == nil {
+		if b.p == nil {
 			continue
 		}
-		cfg := entryOf(provCfg)
-		if cur, ok := s.kept(name, cfg); ok {
+		b.cfg = entryOf(provCfg)
+		if cur, ok := s.kept(name, b.cfg); ok {
+			b.release()
 			next[name] = cur
 			continue
 		}
-		next[name] = builtProvider{p: p, cfg: cfg}
+		next[name] = b
 	}
 	return nil
 }
 
 // newOtherProvider builds any provider but vertex, which startVertexBuilds
-// builds. It returns nil for vertex and for an unknown name with no type.
-func newOtherProvider(name string, provCfg config.ProviderConfig, httpClient *http.Client, logger *slog.Logger) (provider.Provider, error) { //nolint:gocyclo // one case per provider type
+// builds. Its p is nil for vertex and for an unknown name with no type.
+func newOtherProvider(name string, provCfg config.ProviderConfig, httpClient *http.Client, logger *slog.Logger) (builtProvider, error) { //nolint:gocyclo // one case per provider type
 	typ := providerType(name, provCfg)
 	// These providers report a fixed Name(), which is their registry key.
 	if fixedNameProviders[typ] && name != typ {
-		return nil, fmt.Errorf("provider %q: type %q must be named %q", name, typ, typ)
+		return builtProvider{}, fmt.Errorf("provider %q: type %q must be named %q", name, typ, typ)
 	}
 	if key := bedrockOnlyProviderKey(provCfg); key != "" && typ != "bedrock" && typ != "vertex" {
-		return nil, fmt.Errorf("provider %q: %q is not supported", name, key) // vertex: vertexConfig
+		return builtProvider{}, fmt.Errorf("provider %q: %q is not supported", name, key) // vertex: vertexConfig
 	}
 	if provCfg.DefaultMaxTokens != nil && typ != "vertex" {
-		return nil, fmt.Errorf("provider %q: %q is not supported", name, "default_max_tokens")
+		return builtProvider{}, fmt.Errorf("provider %q: %q is not supported", name, "default_max_tokens")
 	}
 	switch typ {
 	case "openrouter":
-		return openrouter.New(provCfg.BaseURL, httpClient), nil
+		return builtProvider{p: openrouter.New(provCfg.BaseURL, httpClient)}, nil
 	case "openai":
-		return openai.New(provCfg.BaseURL, httpClient), nil
+		return builtProvider{p: openai.New(provCfg.BaseURL, httpClient)}, nil
 	case "anthropic":
-		return anthropic.New(provCfg.BaseURL, httpClient), nil
+		return builtProvider{p: anthropic.New(provCfg.BaseURL, httpClient)}, nil
 	case "groq":
-		return groq.New(provCfg.BaseURL, httpClient), nil
+		return builtProvider{p: groq.New(provCfg.BaseURL, httpClient)}, nil
 	case "mistral":
-		return mistral.New(provCfg.BaseURL, httpClient), nil
+		return builtProvider{p: mistral.New(provCfg.BaseURL, httpClient)}, nil
 	case "together":
-		return together.New(provCfg.BaseURL, httpClient), nil
+		return builtProvider{p: together.New(provCfg.BaseURL, httpClient)}, nil
 	case "fireworks":
-		return fireworks.New(provCfg.BaseURL, httpClient), nil
+		return builtProvider{p: fireworks.New(provCfg.BaseURL, httpClient)}, nil
 	case "gemini":
-		return gemini.New(provCfg.BaseURL, httpClient), nil
+		return builtProvider{p: gemini.New(provCfg.BaseURL, httpClient)}, nil
 	case "perplexity":
-		return perplexity.New(provCfg.BaseURL, httpClient), nil
+		return builtProvider{p: perplexity.New(provCfg.BaseURL, httpClient)}, nil
 	case "bedrock":
+		// A provider timeout gives Bedrock its own client in place of the shared one.
+		var own *http.Client
+		if provCfg.Timeout > 0 {
+			own = provider.NewHTTPClient(provCfg.Timeout)
+			httpClient = own
+		}
 		p, err := newBedrockProvider(name, provCfg, httpClient, logger)
 		if err != nil {
-			return nil, err
+			return builtProvider{}, err
 		}
-		return p, nil
+		return builtProvider{p: p, client: own}, nil
 	case "azureopenai":
 		if provCfg.APIVersion == "" {
-			return nil, fmt.Errorf("provider %q: azureopenai requires api_version", name)
+			return builtProvider{}, fmt.Errorf("provider %q: azureopenai requires api_version", name)
 		}
-		return azureopenai.New(name, provCfg.BaseURL, provCfg.APIVersion, httpClient), nil
+		return builtProvider{p: azureopenai.New(name, provCfg.BaseURL, provCfg.APIVersion, httpClient)}, nil
 	case "vertex": // built by startVertexBuilds
-		return nil, nil
+		return builtProvider{}, nil
 	}
 	if provCfg.Type != "" {
-		return nil, fmt.Errorf("provider %q: unknown type %q", name, provCfg.Type)
+		return builtProvider{}, fmt.Errorf("provider %q: unknown type %q", name, provCfg.Type)
 	}
 	logger.Warn("unknown provider, skipping", "provider", name)
-	return nil, nil
+	return builtProvider{}, nil
 }
 
 var fixedNameProviders = map[string]bool{
@@ -676,12 +691,8 @@ func bedrockModelConfig(name, alias string, m config.ModelConfig, logger *slog.L
 	}, nil
 }
 
-// bedrockAWSOptions builds the SDK load options. A provider timeout gives
-// Bedrock its own client in place of the shared one.
+// bedrockAWSOptions builds the SDK load options.
 func bedrockAWSOptions(name string, provCfg config.ProviderConfig, httpClient *http.Client, logger *slog.Logger) []func(*awsconfig.LoadOptions) error {
-	if provCfg.Timeout > 0 {
-		httpClient = provider.NewHTTPClient(provCfg.Timeout)
-	}
 	opts := []func(*awsconfig.LoadOptions) error{
 		awsconfig.WithHTTPClient(httpClient),
 		awsconfig.WithLogger(sdkLogger(logger, name)),

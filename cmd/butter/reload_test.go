@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -500,4 +501,59 @@ func TestReloadInFlightVertexCompletes(t *testing.T) {
 			t.Errorf("request started before the reload: %v", err)
 		}
 	}
+}
+
+// connTracker is a mock upstream that counts connections by state.
+type connTracker struct {
+	*httptest.Server
+	idle, closed atomic.Int64
+}
+
+func newConnTracker(t *testing.T, reply string) *connTracker {
+	t.Helper()
+	c := &connTracker{}
+	c.Server = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, reply)
+	}))
+	c.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		switch s {
+		case http.StateIdle:
+			c.idle.Add(1)
+		case http.StateClosed:
+			c.closed.Add(1)
+		}
+	}
+	c.Start()
+	t.Cleanup(c.Close)
+	return c
+}
+
+// A Bedrock provider with its own client (timeout) that a reload replaces
+// closes that client's idle connections, not after IdleConnTimeout (90 s).
+func TestReloadClosesReplacedBedrockClient(t *testing.T) {
+	bedrockEnv(t)
+	up := newConnTracker(t, messageReply)
+	t.Setenv("AWS_ENDPOINT_URL", up.URL)
+	bedrockYAML := func(timeout string) string {
+		return "providers:\n  bedrock:\n    region: us-east-1\n    timeout: " + timeout +
+			"\n    models:\n      claude: {id: us.anthropic.claude-sonnet-5-5}\nrouting:\n  default_provider: bedrock\n"
+	}
+	h := startReload(t, bedrockYAML("30s"))
+
+	resp, err := h.engine.DispatchAnthropicNative(context.Background(), []byte(`{"model":"claude","max_tokens":8,"messages":[]}`), http.Header{})
+	if err != nil {
+		t.Fatalf("messages: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	h.waitFor("an idle upstream connection", func() bool { return up.idle.Load() >= 1 })
+	if n := up.closed.Load(); n != 0 {
+		t.Fatalf("%d connections closed before the reload", n)
+	}
+
+	h.write(bedrockYAML("31s"))
+	h.waitApplied(1)
+	h.waitFor("the replaced client's idle connection to close", func() bool { return up.closed.Load() >= 1 })
 }
