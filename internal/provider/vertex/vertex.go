@@ -199,6 +199,9 @@ func hasDotDot(path string) bool {
 }
 
 // Close stops the token refresher. It is safe to call more than once.
+// A closed provider still serves with its cached token while that token
+// is still valid; a config reload relies on this to close a replaced provider
+// while its requests are still running.
 func (p *Provider) Close() error {
 	p.tokens.close()
 	return nil

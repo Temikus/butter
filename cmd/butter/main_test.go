@@ -25,11 +25,13 @@ import (
 	"github.com/temikus/butter/internal/provider/vertex"
 )
 
-// tokenServer is a mock OAuth token endpoint; status 0 means 200.
+// tokenServer is a mock OAuth token endpoint; status 0 means 200 and
+// expiresIn 0 means 3600 seconds.
 type tokenServer struct {
 	*httptest.Server
-	hits   atomic.Int64
-	status atomic.Int64
+	hits      atomic.Int64
+	status    atomic.Int64
+	expiresIn atomic.Int64
 }
 
 func newTokenServer(t *testing.T) *tokenServer {
@@ -41,8 +43,12 @@ func newTokenServer(t *testing.T) *tokenServer {
 			http.Error(w, `{"error":"internal"}`, int(s))
 			return
 		}
+		exp := ts.expiresIn.Load()
+		if exp == 0 {
+			exp = 3600
+		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"access_token":"tok","token_type":"Bearer","expires_in":3600}`)
+		_, _ = fmt.Fprintf(w, `{"access_token":"tok","token_type":"Bearer","expires_in":%d}`, exp)
 	}))
 	t.Cleanup(ts.Close)
 	return ts
@@ -78,6 +84,23 @@ func writeFile(t *testing.T, name string, data []byte) string {
 		t.Fatal(err)
 	}
 	return path
+}
+
+// registerProviders builds providers into registry the way startup does,
+// returning the ones holding background work, for Close.
+func registerProviders(registry *provider.Registry, providers map[string]config.ProviderConfig, httpClient *http.Client, logger *slog.Logger) ([]io.Closer, error) {
+	s := newProviderSet(httpClient, logger)
+	if err := s.apply(providers, func(*provider.Registry) {}); err != nil {
+		return nil, err
+	}
+	var closers []io.Closer
+	for _, b := range s.running {
+		registry.Register(b.p)
+		if c, ok := b.p.(io.Closer); ok {
+			closers = append(closers, c)
+		}
+	}
+	return closers, nil
 }
 
 // loadProviders runs a providers YAML block through config.Load and

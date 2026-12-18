@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -393,7 +394,7 @@ func TestEngineReload(t *testing.T) {
 		},
 		Routing: config.RoutingConfig{DefaultProvider: "openrouter"},
 	}
-	engine.Reload(newCfg)
+	engine.Reload(newCfg, engine.st.Load().reg)
 
 	key = engine.selectKey(engine.st.Load(), "openrouter", "")
 	if key != "sk-new" {
@@ -1210,5 +1211,238 @@ func TestEnforceScopes_NoScopes(t *testing.T) {
 	_, err := engine.Dispatch(context.Background(), []byte(`{"model":"gpt-4o","messages":[]}`))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+// keyCheckProvider counts calls and records any call whose key is not its own.
+// It does not write shared state the way mockProvider does, so it is safe
+// under concurrent dispatch.
+type keyCheckProvider struct {
+	name, key  string
+	calls      atomic.Int64
+	mismatches atomic.Int64
+}
+
+func (p *keyCheckProvider) Name() string                              { return p.name }
+func (p *keyCheckProvider) SupportsOperation(provider.Operation) bool { return true }
+func (p *keyCheckProvider) ChatCompletion(_ context.Context, req *provider.ChatRequest) (*provider.ChatResponse, error) {
+	p.calls.Add(1)
+	if req.APIKey != p.key {
+		p.mismatches.Add(1)
+	}
+	return &provider.ChatResponse{StatusCode: 200, RawBody: []byte(`{}`)}, nil
+}
+func (p *keyCheckProvider) ChatCompletionStream(context.Context, *provider.ChatRequest) (provider.Stream, error) {
+	return nil, errors.New("not implemented")
+}
+func (p *keyCheckProvider) Passthrough(context.Context, string, string, io.Reader, http.Header) (*http.Response, error) {
+	return nil, errors.New("not implemented")
+}
+
+func registryOf(providers ...provider.Provider) *provider.Registry {
+	reg := provider.NewRegistry()
+	for _, p := range providers {
+		reg.Register(p)
+	}
+	return reg
+}
+
+func singleKeyConfig(providerName, key string) *config.Config {
+	return &config.Config{
+		Providers: map[string]config.ProviderConfig{
+			providerName: {Keys: []config.KeyConfig{{Key: key, Weight: 1}}},
+		},
+		Routing: config.RoutingConfig{DefaultProvider: providerName},
+	}
+}
+
+// Two instances share one name, each paired with its own key. A dispatch that
+// mixed one reload's provider with another reload's key would be counted.
+func TestReloadPairsProviderWithKeys(t *testing.T) {
+	a := &keyCheckProvider{name: "p", key: "key-a"}
+	b := &keyCheckProvider{name: "p", key: "key-b"}
+	cfgA, regA := singleKeyConfig("p", "key-a"), registryOf(a)
+	cfgB, regB := singleKeyConfig("p", "key-b"), registryOf(b)
+
+	logger := slog.New(slog.DiscardHandler)
+	engine := NewEngine(regA, cfgA, logger, nil)
+
+	var stop atomic.Bool
+	done := make(chan struct{})
+	const workers = 4
+	for range workers {
+		go func() {
+			defer func() { done <- struct{}{} }()
+			for !stop.Load() {
+				if _, err := engine.Dispatch(context.Background(), []byte(`{"model":"m"}`)); err != nil {
+					t.Errorf("dispatch: %v", err)
+					return
+				}
+				runtime.Gosched()
+			}
+		}()
+	}
+
+	// Yield on both sides so that with one P the workers run between reloads.
+	for i := range 2000 {
+		if i%2 == 0 {
+			engine.Reload(cfgB, regB)
+		} else {
+			engine.Reload(cfgA, regA)
+		}
+		runtime.Gosched()
+	}
+	stop.Store(true)
+	for range workers {
+		<-done
+	}
+
+	if a.calls.Load() == 0 || b.calls.Load() == 0 {
+		t.Fatalf("both instances must serve: a=%d b=%d", a.calls.Load(), b.calls.Load())
+	}
+	if m := a.mismatches.Load() + b.mismatches.Load(); m != 0 {
+		t.Fatalf("%d dispatches paired a provider with another config's key", m)
+	}
+}
+
+// blockingStream returns one chunk after release is closed, then EOF.
+type blockingStream struct {
+	release <-chan struct{}
+	chunk   []byte
+	sent    bool
+}
+
+func (s *blockingStream) Next() ([]byte, error) {
+	if s.sent {
+		return nil, io.EOF
+	}
+	<-s.release
+	s.sent = true
+	return s.chunk, nil
+}
+
+func (s *blockingStream) Close() error { return nil }
+
+func TestReloadInFlightDispatchFinishesOnOldProvider(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	oldP := &mockProvider{
+		name: "p",
+		chatFn: func(context.Context, *provider.ChatRequest) (*provider.ChatResponse, error) {
+			close(entered)
+			<-release
+			return &provider.ChatResponse{StatusCode: 200, RawBody: []byte(`old`)}, nil
+		},
+	}
+	newP := &mockProvider{
+		name:     "p",
+		response: &provider.ChatResponse{StatusCode: 200, RawBody: []byte(`new`)},
+	}
+	engine := NewEngine(registryOf(oldP), singleKeyConfig("p", "k"), slog.New(slog.DiscardHandler), nil)
+
+	type result struct {
+		resp *provider.ChatResponse
+		err  error
+	}
+	inFlight := make(chan result, 1)
+	go func() {
+		resp, err := engine.Dispatch(context.Background(), []byte(`{"model":"m"}`))
+		inFlight <- result{resp, err}
+	}()
+	<-entered
+
+	engine.Reload(singleKeyConfig("p", "k"), registryOf(newP))
+
+	resp, err := engine.Dispatch(context.Background(), []byte(`{"model":"m"}`))
+	if err != nil || string(resp.RawBody) != "new" {
+		t.Fatalf("dispatch after reload: body=%v err=%v, want new provider", resp, err)
+	}
+
+	close(release)
+	r := <-inFlight
+	if r.err != nil || string(r.resp.RawBody) != "old" {
+		t.Fatalf("in-flight dispatch: body=%v err=%v, want old provider", r.resp, r.err)
+	}
+}
+
+func TestReloadOpenStreamFinishesOnOldProvider(t *testing.T) {
+	release := make(chan struct{})
+	oldP := &mockProvider{
+		name: "p",
+		streamFn: func(context.Context, *provider.ChatRequest) (provider.Stream, error) {
+			return &blockingStream{release: release, chunk: []byte("old")}, nil
+		},
+	}
+	newP := &mockProvider{
+		name: "p",
+		streamFn: func(context.Context, *provider.ChatRequest) (provider.Stream, error) {
+			return &mockStream{chunks: [][]byte{[]byte("new")}}, nil
+		},
+	}
+	engine := NewEngine(registryOf(oldP), singleKeyConfig("p", "k"), slog.New(slog.DiscardHandler), nil)
+
+	oldStream, err := engine.DispatchStream(context.Background(), []byte(`{"model":"m","stream":true}`))
+	if err != nil {
+		t.Fatalf("open stream: %v", err)
+	}
+
+	engine.Reload(singleKeyConfig("p", "k"), registryOf(newP))
+
+	newStream, err := engine.DispatchStream(context.Background(), []byte(`{"model":"m","stream":true}`))
+	if err != nil {
+		t.Fatalf("stream after reload: %v", err)
+	}
+	if chunk, err := newStream.Next(); err != nil || string(chunk) != "new" {
+		t.Fatalf("stream after reload: chunk=%q err=%v, want new provider", chunk, err)
+	}
+
+	close(release)
+	if chunk, err := oldStream.Next(); err != nil || string(chunk) != "old" {
+		t.Fatalf("open stream: chunk=%q err=%v, want old provider", chunk, err)
+	}
+	if _, err := oldStream.Next(); !errors.Is(err, io.EOF) {
+		t.Fatalf("open stream: want EOF, got %v", err)
+	}
+}
+
+func TestReloadRemovedProviderNotFound(t *testing.T) {
+	gone := &mockProvider{
+		name:     "gone",
+		response: &provider.ChatResponse{StatusCode: 200, RawBody: []byte(`{}`)},
+	}
+	cfg := singleKeyConfig("gone", "k")
+	engine := NewEngine(registryOf(gone), cfg, slog.New(slog.DiscardHandler), nil)
+
+	if _, err := engine.Dispatch(context.Background(), []byte(`{"model":"m"}`)); err != nil {
+		t.Fatalf("dispatch before reload: %v", err)
+	}
+
+	// Routing still names the provider, so only the provider set decides.
+	engine.Reload(cfg, registryOf())
+
+	body := []byte(`{"model":"m"}`)
+	calls := map[string]func() error{
+		"chat": func() error { _, err := engine.Dispatch(context.Background(), body); return err },
+		"stream": func() error {
+			_, err := engine.DispatchStream(context.Background(), []byte(`{"model":"m","stream":true}`))
+			return err
+		},
+		"embeddings": func() error { _, err := engine.DispatchEmbeddings(context.Background(), body); return err },
+		"anthropic": func() error {
+			_, err := engine.DispatchAnthropicNative(context.Background(), body, http.Header{})
+			return err
+		},
+		"passthrough": func() error {
+			_, err := engine.DispatchPassthrough(context.Background(), "gone", "GET", "/x", nil, http.Header{})
+			return err
+		},
+	}
+	for name, call := range calls {
+		t.Run(name, func(t *testing.T) {
+			err := call()
+			if err == nil || !strings.Contains(err.Error(), `provider "gone" not found`) {
+				t.Fatalf("want provider not found, got %v", err)
+			}
+		})
 	}
 }

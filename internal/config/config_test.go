@@ -1007,8 +1007,9 @@ func TestWatcherKeepsConfigOnUnknownKey(t *testing.T) {
 
 	lines := make(logLines, 64)
 	changed := make(chan *Config, 1)
-	w := NewWatcher(path, 10*time.Millisecond, slog.New(slog.NewTextHandler(lines, nil)), func(cfg *Config) {
+	w := NewWatcher(path, 10*time.Millisecond, slog.New(slog.NewTextHandler(lines, nil)), func(cfg *Config) error {
 		changed <- cfg
+		return nil
 	})
 	w.Start()
 	defer w.Stop()
@@ -1031,7 +1032,7 @@ func TestWatcherKeepsConfigOnUnknownKey(t *testing.T) {
 		}
 	}
 
-	// The fixed file reloads, so the failed load left the watcher retrying.
+	// The fixed file is a new version, so it reloads.
 	atomicWriteFile(t, path, minimalConfigAlt)
 	future = future.Add(2 * time.Second)
 	if err := os.Chtimes(path, future, future); err != nil {

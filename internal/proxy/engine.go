@@ -21,24 +21,24 @@ import (
 
 // engineState holds the hot-reloadable portions of Engine configuration.
 // The entire struct is replaced atomically on Reload so in-flight requests
-// always see a consistent snapshot.
+// always see a consistent snapshot: routing, keys and providers from one reload.
 type engineState struct {
 	cfg  *config.Config
 	keys map[string][]config.KeyConfig // provider name -> ordered key list
+	reg  *provider.Registry
 }
 
-func newEngineState(cfg *config.Config) *engineState {
+func newEngineState(cfg *config.Config, reg *provider.Registry) *engineState {
 	keys := make(map[string][]config.KeyConfig, len(cfg.Providers))
 	for name, p := range cfg.Providers {
 		keys[name] = p.Keys
 	}
-	return &engineState{cfg: cfg, keys: keys}
+	return &engineState{cfg: cfg, keys: keys, reg: reg}
 }
 
 // Engine is the core proxy dispatcher. It resolves which provider to use,
 // selects an API key, and dispatches the request.
 type Engine struct {
-	registry *provider.Registry
 	st       atomic.Pointer[engineState] // replaced atomically on Reload
 	logger   *slog.Logger
 	chain    *plugin.Chain // nil means no plugins
@@ -50,19 +50,19 @@ type Engine struct {
 
 func NewEngine(reg *provider.Registry, cfg *config.Config, logger *slog.Logger, chain *plugin.Chain) *Engine {
 	e := &Engine{
-		registry: reg,
-		logger:   logger,
-		chain:    chain,
-		sleepFn:  time.Sleep,
+		logger:  logger,
+		chain:   chain,
+		sleepFn: time.Sleep,
 	}
-	e.st.Store(newEngineState(cfg))
+	e.st.Store(newEngineState(cfg, reg))
 	return e
 }
 
-// Reload atomically replaces routing config and key assignments.
-// Safe to call while requests are in flight.
-func (e *Engine) Reload(cfg *config.Config) {
-	e.st.Store(newEngineState(cfg))
+// Reload atomically replaces routing config, key assignments and providers.
+// Safe to call while requests are in flight: each request keeps the provider
+// it resolved before the swap. Do not register into reg after passing it here.
+func (e *Engine) Reload(cfg *config.Config, reg *provider.Registry) {
+	e.st.Store(newEngineState(cfg, reg))
 }
 
 // SetCache enables response caching with the given cache implementation and TTL.
@@ -127,7 +127,7 @@ func (e *Engine) Dispatch(ctx context.Context, rawBody []byte) (*provider.ChatRe
 
 	var lastErr error
 	for _, providerName := range providerNames {
-		p, err := e.registry.Get(providerName)
+		p, err := st.reg.Get(providerName)
 		if err != nil {
 			lastErr = err
 			continue
@@ -231,7 +231,7 @@ func (e *Engine) DispatchStream(ctx context.Context, rawBody []byte) (provider.S
 
 	var lastErr error
 	for _, providerName := range providerNames {
-		p, err := e.registry.Get(providerName)
+		p, err := st.reg.Get(providerName)
 		if err != nil {
 			lastErr = err
 			continue
@@ -398,7 +398,7 @@ func pow(base float64, exp int) float64 {
 // It selects an API key and delegates to the provider's Passthrough method.
 func (e *Engine) DispatchPassthrough(ctx context.Context, providerName, method, path string, body io.Reader, headers http.Header) (*http.Response, error) {
 	st := e.st.Load()
-	p, err := e.registry.Get(providerName)
+	p, err := st.reg.Get(providerName)
 	if err != nil {
 		return nil, err
 	}
@@ -460,7 +460,7 @@ func (e *Engine) DispatchEmbeddings(ctx context.Context, rawBody []byte) (*provi
 	var lastErr error
 
 	for _, name := range providerNames {
-		p, err := e.registry.Get(name)
+		p, err := st.reg.Get(name)
 		if err != nil {
 			lastErr = err
 			continue
@@ -566,7 +566,7 @@ func (e *Engine) DispatchAnthropicNative(ctx context.Context, rawBody []byte, cl
 
 	var lastErr error
 	for _, providerName := range providerNames {
-		p, err := e.registry.Get(providerName)
+		p, err := st.reg.Get(providerName)
 		if err != nil {
 			lastErr = err
 			continue

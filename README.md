@@ -41,7 +41,7 @@ Your App ──▶ Butter ──▶ OpenAI / Anthropic / Bedrock / Gemini / Groq
 - Built-in Prometheus metrics plugin (OTel SDK instruments, `/metrics` endpoint)
 - Built-in distributed tracing plugin (OTel SDK, OTLP HTTP export)
 - Response caching (in-memory LRU or Redis backend; SHA256 cache key; temperature=0 non-streaming only)
-- Config hot-reload of routing and provider keys (mtime polling, atomic engine swap, no restart). Other provider settings, such as Bedrock and Vertex `models:`, need a restart ([#177](https://github.com/Temikus/butter/issues/177))
+- Config hot-reload of routing, keys and providers (mtime polling, one atomic engine swap, no restart). See [Hot reload](#hot-reload)
 - **Application keys** for usage tracking and attribution — vend `btr_` tokens, track per-key request/token counts, optional enforcement via `require_key`, key lifecycle (revoke/rotate/expiry), per-key rate limiting, per-key Prometheus metrics, token counts on chat, streaming chat (OpenAI and Anthropic formats) and `/v1/embeddings`, structured audit log, and per-key scopes (model/provider restrictions with 403 enforcement)
 - Per-provider `credential_mode` — `stored` (default, inject managed keys) or `passthrough` (forward client's own auth headers unchanged)
 - Request body size cap (`server.max_request_bytes`, default 32 MiB) — bounds inbound bodies against memory-exhaustion DoS; over-cap requests get `413` (set negative to disable)
@@ -154,6 +154,20 @@ plugins:
 > the load balancer's own address and all of your clients share a single RPM budget.
 > The list takes CIDRs or bare IPs, IPv4 and IPv6, and an unparseable entry fails
 > startup rather than being ignored.
+
+#### Hot reload
+
+Butter checks the config file's modification time every 5 s. When it changes, Butter loads the file and runs the startup checks on the provider entries, changed or not. Any failure rejects the whole reload, and the log names the cause. If all pass, routing, keys and providers switch in one step:
+
+- A changed provider entry is rebuilt with its new settings, such as `base_url`, `region`, `models:`, credentials or `timeout`. An added provider starts serving. A removed one stops: a new request to it gets `provider "<name>" not found`, unless the response cache answers it (next point).
+- With `cache` enabled, a reload does not clear the response cache. Cache keys hold the provider name, not its settings, and Butter checks the cache before it looks up the provider. So a repeated request still routed to a rebuilt or removed provider can get the cached answer until `cache.ttl` expires (default 5m) ([#208](https://github.com/Temikus/butter/issues/208)).
+- An entry that did not change keeps its running provider. An edit to `keys:` alone swaps the keys and rebuilds nothing. A change outside the file that Butter reads only when it builds the provider, such as an AWS profile, applies only when its entry is edited or Butter restarts. A rotated Vertex key file is re-read on token refresh, see [Credentials](#credentials).
+- Requests already running finish on the provider they started on.
+- A changed or added Vertex entry fetches its first token before the reload applies, which takes at most 10 s. If the fetch fails, the reload still applies, and that provider returns 503 until a fetch works, as after startup.
+
+A file that startup would reject changes nothing, whether the fault is in the YAML or in one entry: the running routing, keys and providers keep serving, and the routing and key edits in that file do not apply either. Butter logs the error once, on a line that says `keeping current config`, and logs `config reloaded` only after a reload applies. A failed file is not tried again until it changes. If the cause was outside the file, such as a credentials file that was missing, save the config file again.
+
+These need a restart: `server` (the upstream HTTP client keeps the startup `write_timeout`), `plugins`, `wasm_plugins`, `cache`, `app_keys`, and Vertex key JSON held in a `credentials_env` variable.
 
 ### 3. Run
 
@@ -326,11 +340,11 @@ An alias value replaces the provider value; lists are not merged, and an empty l
 
 Clients send the alias as `model`. Route it to `bedrock` under `routing.models`, as for Vertex. Chat and embeddings serve only listed aliases: any other model name gets a 404 with no upstream call, unless `allow_unlisted_models` is on.
 
-- Butter builds one Bedrock client per region at startup, and the aliases in that region share it.
+- Butter builds one Bedrock client per region, and the aliases in that region share it.
 - An inference profile ARN names its region. If it differs from the alias's region, startup fails with an error naming the alias.
 - An application inference profile ARN says nothing about the model, so `id` must name the model behind it. `id` picks the chat or embeddings format, the reasoning mapping and the structured output default.
 - Regions in config must be lowercase letters, digits and single hyphens, such as `us-gov-west-1`.
-- A change under `models:` needs a restart. Hot reload does not rebuild providers ([#177](https://github.com/Temikus/butter/issues/177)).
+- A change under `models:` applies on [hot reload](#hot-reload).
 
 `/v1/messages` resolves a model name in this order: a `models:` alias (its ID or profile, in its region), then `model_map`, then the convention `anthropic.<name>-v1:0`, in the provider region. `allow_unlisted_models` does not apply to this path. The last two send a bare foundation model ID, which Bedrock rejects for models that are served only through an inference profile, such as Claude Haiku 4.5 and Claude Sonnet 5.5. Use an alias for those. The alias's other settings (`drop_params`, cache and structured output keys) do not apply to `/v1/messages`.
 
@@ -606,7 +620,7 @@ routing:
 | `structured_output`, `forced_tool_choice`, `cache_control_injection_points`, `request_injection_points` | alias | Claude chat, as on Bedrock. See [Claude chat](#claude-chat). |
 | `base_url` | provider | Replaces the scheme and host of every Vertex URL. For tests against a mock. |
 
-An alias value replaces the provider value; lists are not merged, and an empty list on an alias clears the provider's list. `keys`, `model_map` and `credential_mode: passthrough` on a vertex entry fail startup. So do `inference_profile`, `cache_control_mode`, `timeout` and `max_attempts`, and a Claude chat key on an alias whose publisher is not `anthropic`. `default_max_tokens` on the provider is allowed beside Gemini aliases and does not apply to them.
+An alias value replaces the provider value; lists are not merged, and an empty list on an alias clears the provider's list. `keys`, `model_map` and `credential_mode: passthrough` on a vertex entry fail startup. So do `inference_profile`, `cache_control_mode`, `timeout` and `max_attempts`, and a Claude chat key on an alias whose publisher is not `anthropic`. `default_max_tokens` on the provider is allowed beside Gemini aliases and does not apply to them. A changed entry applies on [hot reload](#hot-reload).
 
 ### Aliases and cost isolation
 
