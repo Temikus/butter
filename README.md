@@ -157,7 +157,7 @@ plugins:
 
 #### Hot reload
 
-Butter checks the config file's modification time every 5 s. When it changes, Butter loads the file and runs every startup check on every provider entry, changed or not. If all pass, routing, keys and providers switch in one step:
+Butter checks the config file's modification time every 5 s. When it changes, Butter loads the file and checks every provider entry with the startup checks, changed or not, and rejects the reload at the first failure. If all pass, routing, keys and providers switch in one step:
 
 - A changed provider entry is rebuilt with its new settings, such as `base_url`, `region`, `models:`, credentials or `timeout`. An added provider starts serving. A removed one stops: new requests to it get `provider "<name>" not found`.
 - An entry that did not change keeps its running provider. An edit to `keys:` alone swaps the keys and rebuilds nothing. A change outside the file that Butter reads only when it builds the provider, such as an AWS profile, applies only when its entry is edited or Butter restarts. A rotated Vertex key file is re-read on token refresh, see [Credentials](#credentials).
