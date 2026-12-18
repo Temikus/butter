@@ -370,6 +370,7 @@ An alias that sets both keys of one pair fails startup, even when the values are
 
 A parameter in `drop_params` is removed before anything else reads it, `response_format`, `reasoning_effort` and `thinking` included. `cache_control` in `drop_params` removes every cache marker the client sent.
 
+- With no `max_tokens` or `max_completion_tokens`, and no thinking budget (see [Bedrock reasoning](#bedrock-reasoning)), Butter sends no `maxTokens`, and Bedrock applies its own default. In December 2026, Converse requests with no `maxTokens` ended normally (`end_turn`) after 17,004 output tokens on Claude Sonnet 4.6 and 8,004 on Claude Haiku 4.5. So the default is above 4096 on both, and above 8192 on Sonnet 4.6. We have not measured its value, or checked other models or streaming (ConverseStream). `default_max_tokens` is not supported on Bedrock.
 - `system` and `developer` messages become the Converse `system` field. Consecutive turns with the same role are merged, because Converse needs alternating roles.
 - Content parts are `text` and `image_url`. An image must be a base64 data URI (`png`, `jpeg`, `gif` or `webp`); a remote image URL is a 400.
 - `tool_choice`: `auto`, `required` and a named function become Converse `auto`, `any` and `tool`. `none` sends no tool choice.
@@ -685,7 +686,7 @@ For Claude, this path accepts and refuses the same requests as Bedrock chat, and
 
 Differences from Bedrock that a client can see:
 
-- `max_tokens` when the client sends none: Butter sends a default (see [Claude chat `max_tokens`](#claude-chat-max_tokens)). Bedrock sends nothing and AWS applies its own default, so the same request can give a longer answer from Vertex.
+- `max_tokens` when the client sends none: Butter sends a default, from Claude 4 the model's maximum output (see [Claude chat `max_tokens`](#claude-chat-max_tokens)). Bedrock, with no thinking budget, sends nothing and AWS applies its own default, which we have not measured (see [Bedrock chat requests](#bedrock-chat-requests)), so the same request can stop at a different length on each.
 - `id` is `chatcmpl-` plus Anthropic's message ID. `model` is the alias on both.
 - Redacted reasoning `data` is Anthropic's string as sent, and Bedrock's is base64 of Bedrock's bytes. We have not checked that the two match.
 - An upstream 4xx or 5xx keeps its status. The message is the upstream's `error.message`, after `vertex provider "<name>": `. A `/v1/messages` client still gets the raw Anthropic body.
