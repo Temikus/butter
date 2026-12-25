@@ -123,10 +123,8 @@ routing:
   models:
     "gpt-4o":
       providers: [openai, openrouter]
-      strategy: priority
     "claude-haiku-4-5-20251001":
       providers: [anthropic, openrouter]
-      strategy: priority
   failover:
     enabled: true
     max_retries: 3
@@ -721,7 +719,6 @@ routing:
   models:
     claude-haiku:
       providers: [vertex-team-a, bedrock]
-      strategy: priority
   failover:
     enabled: true
     retry_on: [429, 500, 502, 503, 504]

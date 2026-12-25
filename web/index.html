@@ -215,7 +215,7 @@ client.chat.completions.create(
             <span class="eyebrow">Architecture</span>
             <h2 class="h2">One hop. Five stages.</h2>
           </div>
-          <p class="lede">OpenAI-compatible streams are relayed as-is and flushed per chunk. Other formats are translated once, event by event.</p>
+          <p class="lede">OpenAI-compatible streams are relayed as-is and flushed per chunk. OpenAI requests to native-format providers are translated once, event by event.</p>
         </div>
 
         <div class="flow">
@@ -274,7 +274,7 @@ go build -o pkg/bin/butter ./cmd/butter/
 
 <span class="c"># 2 · configure</span>
 cp config.example.yaml config.yaml
-<span class="c"># every key the config names; delete providers you don't use</span>
+<span class="c"># or remove a provider you don't use, and its routes</span>
 export OPENAI_API_KEY="sk-..." ANTHROPIC_API_KEY="sk-ant-..."
 export OPENROUTER_API_KEY="sk-or-v1-..."
 
@@ -292,7 +292,7 @@ tar -xzf butter_${V}_${P}.tar.gz
 <span class="c"># 2 · configure</span>
 curl -LO https://raw.githubusercontent.com/temikus/butter/v$V/config.example.yaml
 mv config.example.yaml config.yaml
-<span class="c"># every key the config names; delete providers you don't use</span>
+<span class="c"># or remove a provider you don't use, and its routes</span>
 export OPENAI_API_KEY="sk-..." ANTHROPIC_API_KEY="sk-ant-..."
 export OPENROUTER_API_KEY="sk-or-v1-..."
 
@@ -304,7 +304,7 @@ export OPENROUTER_API_KEY="sk-or-v1-..."
 <pre class="code"><span class="c"># 1 · configure</span>
 curl -LO https://raw.githubusercontent.com/temikus/butter/v0.7.0/config.example.yaml
 mv config.example.yaml config.yaml
-<span class="c"># every key the config names; delete providers you don't use</span>
+<span class="c"># or remove a provider you don't use, and its routes</span>
 export OPENAI_API_KEY="sk-..." ANTHROPIC_API_KEY="sk-ant-..."
 export OPENROUTER_API_KEY="sk-or-v1-..."
 

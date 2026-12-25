@@ -196,7 +196,7 @@ routing:
 
       <section class="doc-section" id="caching">
         <h2>Caching</h2>
-        <p>Non-streaming requests with <code>temperature</code> 0 or unset are cached, keyed on provider, <code>model</code>, <code>messages</code>, <code>temperature</code>, <code>top_p</code>, <code>max_tokens</code> and <code>stop</code>. Use the in-memory LRU for a single instance, or Redis to share the cache across replicas.</p>
+        <p>Non-streaming requests with <code>temperature</code> 0 or unset are cached, keyed on provider, <code>model</code>, <code>messages</code>, <code>temperature</code>, <code>top_p</code>, <code>max_tokens</code> and <code>stop</code>. Other fields, such as <code>tools</code> and <code>response_format</code>, are not part of the key, so requests that differ only in those share a cached response. Use the in-memory LRU for a single instance, or Redis to share the cache across replicas.</p>
         <div class="code-window">
           <div class="window-bar">
             <span class="window-title">config.yaml</span>
