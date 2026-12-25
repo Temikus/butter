@@ -22,7 +22,7 @@
       <a href="./" class="brand">
         <img src="logo_no_text.png" alt="" width="74" height="32">
         Butter
-        <span class="version-pill">v0.6.3</span>
+        <span class="version-pill">v0.7.0</span>
       </a>
       <button class="nav-toggle" aria-label="Toggle navigation" aria-expanded="false">
         <span></span><span></span><span></span>
@@ -59,9 +59,10 @@
       <ul class="docs-group">
         <li class="eyebrow">Guides</li>
         <li><a href="#routing">Routing &amp; failover</a></li>
-        <li><a href="https://github.com/temikus/butter/blob/main/config.example.yaml#L252">App keys</a></li>
-        <li><a href="https://github.com/temikus/butter#drop-in-replacement">Anthropic &amp; Bedrock</a></li>
+        <li><a href="https://github.com/temikus/butter/blob/main/config.example.yaml#L257">App keys</a></li>
+        <li><a href="https://github.com/temikus/butter#drop-in-replacement">Using an OpenAI SDK</a></li>
         <li><a href="#bedrock">AWS Bedrock</a></li>
+        <li><a href="https://github.com/temikus/butter#google-cloud-vertex-ai">Google Cloud Vertex AI</a></li>
         <li><a href="https://github.com/temikus/butter#features">Observability</a></li>
         <li><a href="#caching">Caching</a></li>
         <li><a href="https://github.com/temikus/butter/tree/main/plugins/example-wasm">WASM plugins</a></li>
@@ -89,6 +90,11 @@
       <div class="callout">
         <strong>NOTE</strong>
         <p>Unset variables fail startup with an error that names every missing one. A reference on a commented-out line is ignored.</p>
+      </div>
+
+      <div class="callout">
+        <strong>MAIN</strong>
+        <p>This page follows the <code>main</code> branch. Two parts are newer than v0.7.0 and need a build from source: the <a class="link-underline" href="#bedrock">AWS Bedrock</a> section, and hot reload of providers. v0.7.0 reloads routing and keys only.</p>
       </div>
 
       <section class="doc-section" id="providers">
@@ -126,7 +132,7 @@
 
       <section class="doc-section" id="routing">
         <h2>Routing</h2>
-        <p>Map a model name to an ordered list of providers. With failover on, Butter retries the next provider on the listed status codes, backing off exponentially.</p>
+        <p>Map a model name to an ordered list of providers. With failover on, Butter retries a provider on the <code>retry_on</code> status codes, backing off exponentially, then moves to the next one. Any other error moves on at once.</p>
         <div class="code-window">
           <div class="window-bar">
             <span class="window-title">config.yaml</span>
@@ -135,9 +141,8 @@
 <pre class="code">routing:
   default_provider: openrouter
   models:
-    "claude-sonnet-4-20250514":
+    "claude-haiku-4-5-20251001":
       providers: [anthropic, openrouter]
-      strategy: priority      <span class="c"># priority | round-robin | weighted</span>
   failover:
     enabled: true
     max_retries: 3
@@ -191,7 +196,7 @@ routing:
 
       <section class="doc-section" id="caching">
         <h2>Caching</h2>
-        <p>Non-streaming requests with <code>temperature</code> 0 or unset are cached, keyed on provider, model, messages, and parameters. Use the in-memory LRU for a single instance, or Redis to share the cache across replicas.</p>
+        <p>Non-streaming requests with <code>temperature</code> 0 or unset are cached, keyed on provider, <code>model</code>, <code>messages</code>, <code>temperature</code>, <code>top_p</code>, <code>max_tokens</code> and <code>stop</code>. Use the in-memory LRU for a single instance, or Redis to share the cache across replicas.</p>
         <div class="code-window">
           <div class="window-bar">
             <span class="window-title">config.yaml</span>
@@ -238,7 +243,7 @@ routing:
           <thead><tr><th>Field</th><th>Type</th><th>Description</th></tr></thead>
           <tbody>
             <tr><td>max_request_bytes</td><td>int</td><td>Bodies over the cap get <code>413</code>. Defaults to 32 MiB, matching Anthropic's request limit.</td></tr>
-            <tr><td>write_timeout</td><td>duration</td><td>Deadline for each write. Streaming relays push it forward on every chunk. It also caps the upstream request, so streams longer than this are cut off (<a class="link-underline" href="https://github.com/temikus/butter/issues/132">#132</a>).</td></tr>
+            <tr><td>write_timeout</td><td>duration</td><td>Deadline for each write. Streaming relays push it forward on every chunk. It is also the idle timeout for upstream calls: it bounds the wait for a reply and each gap in a stream, not the stream's length.</td></tr>
             <tr><td>read_header_timeout</td><td>duration</td><td>How long request headers may take to arrive. Bounds slowloris clients.</td></tr>
             <tr><td>idle_timeout</td><td>duration</td><td>How long an idle keep-alive connection is held open.</td></tr>
           </tbody>
@@ -250,7 +255,7 @@ routing:
           <span>← Previous</span>
           <strong>Installation</strong>
         </a>
-        <a href="https://github.com/temikus/butter/blob/main/config.example.yaml#L252" class="next">
+        <a href="https://github.com/temikus/butter/blob/main/config.example.yaml#L257" class="next">
           <span>Next →</span>
           <strong>App keys</strong>
         </a>

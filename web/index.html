@@ -3,12 +3,12 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Butter — One endpoint. Eleven providers. 59μs.</title>
-  <meta name="description" content="Butter is an open-source AI proxy gateway written in Go. OpenAI- and Anthropic-compatible, routes to 11 providers with failover, app keys, and usage tracking for about 59μs of overhead.">
+  <title>Butter — One endpoint. Twelve providers. 59μs.</title>
+  <meta name="description" content="Butter is an open-source AI proxy gateway written in Go. OpenAI- and Anthropic-compatible, routes to 12 providers with failover, app keys, and usage tracking for about 59μs of overhead.">
 
   <!-- Open Graph -->
-  <meta property="og:title" content="Butter — One endpoint. Eleven providers. 59μs.">
-  <meta property="og:description" content="Open-source AI proxy gateway in Go. OpenAI- and Anthropic-compatible, 11 providers, failover, app keys, ~59μs overhead.">
+  <meta property="og:title" content="Butter — One endpoint. Twelve providers. 59μs.">
+  <meta property="og:description" content="Open-source AI proxy gateway in Go. OpenAI- and Anthropic-compatible, 12 providers, failover, app keys, ~59μs overhead.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://butterproxy.org/">
   <meta property="og:image" content="https://butterproxy.org/og.png">
@@ -18,7 +18,7 @@
   <!-- Twitter Card -->
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Butter — AI proxy gateway">
-  <meta name="twitter:description" content="One endpoint. Eleven providers. 59μs of overhead. Written in Go.">
+  <meta name="twitter:description" content="One endpoint. Twelve providers. 59μs of overhead. Written in Go.">
   <meta name="twitter:image" content="https://butterproxy.org/og.png">
 
   <link rel="icon" href="logo.jpg" type="image/jpeg">
@@ -35,7 +35,7 @@
       <a href="./" class="brand">
         <img src="logo_no_text.png" alt="" width="74" height="32">
         Butter
-        <span class="version-pill">v0.6.3</span>
+        <span class="version-pill">v0.7.0</span>
       </a>
       <button class="nav-toggle" aria-label="Toggle navigation" aria-expanded="false">
         <span></span><span></span><span></span>
@@ -60,7 +60,7 @@
         <span class="eyebrow">Open-source AI gateway · Go · Apache-2.0</span>
         <h1>
           <span>One endpoint.</span>
-          <span>Eleven providers.</span>
+          <span>Twelve providers.</span>
           <span class="marker">59μs.</span>
         </h1>
         <p class="subtitle">
@@ -83,9 +83,9 @@
 client = OpenAI(</span><span class="del">-   base_url="https://api.openai.com/v1",</span><span class="add">+   base_url="http://localhost:8080/v1",</span><span>)
 
 client.chat.completions.create(
-    model="claude-sonnet-4-20250514",
+    model="claude-haiku-4-5-20251001",
     messages=[{"role": "user", "content": "Hi"}],
-)</span><span class="note"># same SDK, any of 11 providers, failover included</span></pre>
+)</span><span class="note"># same SDK, any of 12 providers, failover included</span></pre>
       </figure>
     </section>
 
@@ -98,6 +98,7 @@ client.chat.completions.create(
         <li>AWS Bedrock</li>
         <li>Azure OpenAI</li>
         <li>Gemini</li>
+        <li>Google Vertex AI</li>
         <li>OpenRouter</li>
         <li>Groq</li>
         <li>Mistral</li>
@@ -156,10 +157,10 @@ client.chat.completions.create(
         <div class="group">
           <span class="group-num">01</span>
           <h3>Routing &amp; failover</h3>
-          <p>Send any model to any of 11 providers, and keep answering when one goes down.</p>
+          <p>Send any model to any of 12 providers, and keep answering when one goes down.</p>
           <ul>
             <li>OpenAI + Anthropic-native APIs</li>
-            <li>Priority or round-robin routing</li>
+            <li>Ordered provider lists per model</li>
             <li>Retry-on status codes with backoff</li>
             <li>Anthropic ↔ Bedrock failover</li>
             <li>Weighted provider-key rotation</li>
@@ -214,7 +215,7 @@ client.chat.completions.create(
             <span class="eyebrow">Architecture</span>
             <h2 class="h2">One hop. Five stages.</h2>
           </div>
-          <p class="lede">Streaming bytes are relayed as-is and flushed per chunk. Nothing is re-serialized on the way through.</p>
+          <p class="lede">OpenAI-compatible streams are relayed as-is and flushed per chunk. Other formats are translated once, event by event.</p>
         </div>
 
         <div class="flow">
@@ -241,7 +242,7 @@ client.chat.completions.create(
             <li>OpenAI</li>
             <li>Anthropic</li>
             <li>AWS Bedrock</li>
-            <li class="more">+ 8 more</li>
+            <li class="more">+ 9 more</li>
           </ul>
         </div>
       </div>
@@ -252,10 +253,10 @@ client.chat.completions.create(
       <div class="qs-copy">
         <span class="eyebrow">Quick start</span>
         <h2 class="h2">Running in under a minute.</h2>
-        <p>Build from source or grab a signed release, export a provider key, and go. Config reloads live, so you can tune routing without a restart.</p>
+        <p>Build from source or grab a signed release, export your provider keys, and go. Config reloads live, so you can tune routing without a restart.</p>
         <ul class="qs-links">
           <li><a href="docs.html">Configuration reference →</a></li>
-          <li><a href="https://github.com/temikus/butter/blob/main/config.example.yaml#L252">App keys configuration →</a></li>
+          <li><a href="https://github.com/temikus/butter/blob/main/config.example.yaml#L257">App keys configuration →</a></li>
           <li><a href="https://github.com/temikus/butter/tree/main/plugins/example-wasm">Writing a WASM plugin →</a></li>
         </ul>
       </div>
@@ -273,7 +274,9 @@ go build -o pkg/bin/butter ./cmd/butter/
 
 <span class="c"># 2 · configure</span>
 cp config.example.yaml config.yaml
-export OPENAI_API_KEY="sk-..."
+<span class="c"># every key the config names; delete providers you don't use</span>
+export OPENAI_API_KEY="sk-..." ANTHROPIC_API_KEY="sk-ant-..."
+export OPENROUTER_API_KEY="sk-or-v1-..."
 
 <span class="c"># 3 · run</span>
 ./pkg/bin/butter -config config.yaml
@@ -281,15 +284,17 @@ export OPENAI_API_KEY="sk-..."
         </div>
         <div class="tab-panel" role="tabpanel" id="panel-binary" aria-labelledby="tab-binary" hidden>
 <pre class="code"><span class="c"># 1 · download (linux|darwin, amd64|arm64)</span>
-V=0.6.3 P=darwin_arm64
+V=0.7.0 P=darwin_arm64
 curl -LO https://github.com/temikus/butter/releases/download/v$V/butter_${V}_${P}.tar.gz
 tar -xzf butter_${V}_${P}.tar.gz
 <span class="c"># checksums.txt is cosign-signed; see the release page</span>
 
 <span class="c"># 2 · configure</span>
-curl -LO https://raw.githubusercontent.com/temikus/butter/main/config.example.yaml
+curl -LO https://raw.githubusercontent.com/temikus/butter/v$V/config.example.yaml
 mv config.example.yaml config.yaml
-export OPENAI_API_KEY="sk-..."
+<span class="c"># every key the config names; delete providers you don't use</span>
+export OPENAI_API_KEY="sk-..." ANTHROPIC_API_KEY="sk-ant-..."
+export OPENROUTER_API_KEY="sk-or-v1-..."
 
 <span class="c"># 3 · run</span>
 ./butter -config config.yaml
@@ -297,15 +302,18 @@ export OPENAI_API_KEY="sk-..."
         </div>
         <div class="tab-panel" role="tabpanel" id="panel-docker" aria-labelledby="tab-docker" hidden>
 <pre class="code"><span class="c"># 1 · configure</span>
-curl -LO https://raw.githubusercontent.com/temikus/butter/main/config.example.yaml
+curl -LO https://raw.githubusercontent.com/temikus/butter/v0.7.0/config.example.yaml
 mv config.example.yaml config.yaml
-export OPENAI_API_KEY="sk-..."
+<span class="c"># every key the config names; delete providers you don't use</span>
+export OPENAI_API_KEY="sk-..." ANTHROPIC_API_KEY="sk-ant-..."
+export OPENROUTER_API_KEY="sk-or-v1-..."
 
 <span class="c"># 2 · run (distroless, cosign-signed, SLSA provenance)</span>
 docker run --rm -p 8080:8080 \
   -v "$PWD/config.yaml:/config.yaml:ro" \
-  -e OPENAI_API_KEY \
-  ghcr.io/temikus/butter:0.6
+  -e OPENAI_API_KEY -e ANTHROPIC_API_KEY \
+  -e OPENROUTER_API_KEY \
+  ghcr.io/temikus/butter:0.7
 <span class="out">{"level":"INFO","msg":"butter listening","address":":8080"}</span></pre>
         </div>
       </div>
