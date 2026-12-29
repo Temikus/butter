@@ -12,8 +12,8 @@ func (u *ImageURL) DataURI() (mediaType, data string, err error) {
 	if u == nil {
 		return "", "", badRequest("image_url part has no image_url")
 	}
-	rest, ok := strings.CutPrefix(u.URL, "data:")
-	if !ok {
+	scheme, rest, ok := strings.Cut(u.URL, ":")
+	if !ok || !strings.EqualFold(scheme, "data") {
 		return "", "", badRequest("remote image URLs are not supported; send the image as a base64 data URI")
 	}
 	meta, data, ok := strings.Cut(rest, ",")
@@ -21,9 +21,10 @@ func (u *ImageURL) DataURI() (mediaType, data string, err error) {
 	if !ok || !isBase64 {
 		return "", "", badRequest("image data URI must be base64")
 	}
-	switch mime {
+	mediaType = strings.ToLower(mime)
+	switch mediaType {
 	case "image/png", "image/jpeg", "image/gif", "image/webp":
-		return mime, data, nil
+		return mediaType, data, nil
 	case "image/jpg":
 		return "image/jpeg", data, nil
 	}
