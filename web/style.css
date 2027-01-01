@@ -286,8 +286,7 @@ code, pre { font-family: var(--font-mono); }
 .provider-list {
   display: flex;
   flex-wrap: wrap;
-  justify-content: space-between;
-  gap: 12px 28px;
+  gap: 12px 36px;
   list-style: none;
 }
 
@@ -830,7 +829,6 @@ code, pre { font-family: var(--font-mono); }
   .h2 { font-size: 34px; }
   .section-head { flex-direction: column; align-items: flex-start; gap: 20px; margin-bottom: 40px; }
 
-  .provider-list { justify-content: flex-start; }
   /* 17px bold is below WCAG "large text"; --on-ink-dim (3.5:1) would fail AA. */
   .provider-list li { font-size: 17px; color: var(--muted); }
 
@@ -859,5 +857,7 @@ code, pre { font-family: var(--font-mono); }
   .code-window pre { font-size: 12.5px; }
   .fields th:nth-child(1) { width: auto; }
   .fields th:nth-child(2), .fields td:nth-child(2) { display: none; }
+  /* Long config keys would otherwise push the page wider than the screen. */
+  .fields td:nth-child(1) { overflow-wrap: anywhere; min-width: 120px; }
   .pager { flex-direction: column; }
 }

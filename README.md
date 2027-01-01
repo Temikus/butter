@@ -29,18 +29,18 @@ Your App ──▶ Butter ──▶ OpenAI / Anthropic / Bedrock / Gemini / Groq
 - Anthropic Messages API — `POST /v1/messages` (streaming & non-streaming), with failover across Anthropic-native providers
 - **12 providers**: OpenAI, Anthropic, AWS Bedrock, Azure OpenAI, Gemini, Google Cloud Vertex AI, OpenRouter, Groq, Mistral, Together.ai, Fireworks, Perplexity — shared `openaicompat` base for OpenAI-compatible APIs; `AnthropicNativeHandler` interface for Anthropic-format providers (Anthropic, Bedrock, Vertex AI)
 - Anthropic, Gemini, Bedrock Converse & Vertex Claude format translation (OpenAI requests automatically converted to/from native formats)
-- Multi-provider routing with model-specific provider lists and priority/round-robin strategies
+- Multi-provider routing with ordered, model-specific provider lists
 - Weighted random key selection with per-key model allowlists
 - Multi-provider failover with configurable retry-on status codes and exponential backoff
 - **WASM plugin sandbox** via [Extism](https://extism.org/)/wazero — load external `.wasm` plugins with zero CGo, full sandbox isolation
 - **Prompt injection guard** WASM plugin — scans requests for ~60 injection patterns across 7 categories (instruction override, jailbreak, prompt extraction, etc.) with Unicode bypass detection; block, log, or tag modes
 - Plugin system with ordered hook chains (`pre_http`, `post_http`, `pre_llm`, `post_llm`, stream chunks, observability traces)
 - Plugin short-circuit support (plugins can reject or rewrite requests before they reach the provider)
-- Built-in rate limiter plugin (token bucket, global or per-IP, configurable RPM)
+- Built-in rate limiter plugin (token bucket, global, per-IP or per-app-key, configurable RPM)
 - Built-in request logging plugin (structured slog, provider/model/status/duration)
 - Built-in Prometheus metrics plugin (OTel SDK instruments, `/metrics` endpoint)
 - Built-in distributed tracing plugin (OTel SDK, OTLP HTTP export)
-- Response caching (in-memory LRU or Redis backend; SHA256 cache key; temperature=0 non-streaming only)
+- Response caching (in-memory LRU or Redis backend; SHA256 cache key; non-streaming requests with temperature 0 or unset only)
 - Config hot-reload of routing, keys and providers (mtime polling, one atomic engine swap, no restart). See [Hot reload](#hot-reload)
 - **Application keys** for usage tracking and attribution — vend `btr_` tokens, track per-key request/token counts, optional enforcement via `require_key`, key lifecycle (revoke/rotate/expiry), per-key rate limiting, per-key Prometheus metrics, token counts on chat, streaming chat (OpenAI and Anthropic formats) and `/v1/embeddings`, structured audit log, and per-key scopes (model/provider restrictions with 403 enforcement)
 - Per-provider `credential_mode` — `stored` (default, inject managed keys) or `passthrough` (forward client's own auth headers unchanged)
@@ -123,10 +123,8 @@ routing:
   models:
     "gpt-4o":
       providers: [openai, openrouter]
-      strategy: priority
-    "claude-sonnet-4-20250514":
+    "claude-haiku-4-5-20251001":
       providers: [anthropic, openrouter]
-      strategy: priority
   failover:
     enabled: true
     max_retries: 3
@@ -721,7 +719,6 @@ routing:
   models:
     claude-haiku:
       providers: [vertex-team-a, bedrock]
-      strategy: priority
   failover:
     enabled: true
     retry_on: [429, 500, 502, 503, 504]
