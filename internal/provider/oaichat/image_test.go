@@ -9,6 +9,9 @@ import (
 func TestDataURI(t *testing.T) {
 	ok := []struct{ url, mediaType, data string }{
 		{"data:image/png;base64,iVBORw0KGgo=", "image/png", "iVBORw0KGgo="},
+		{"DATA:image/png;base64,iVBORw0KGgo=", "image/png", "iVBORw0KGgo="},
+		{"data:Image/PNG;base64,iVBORw0KGgo=", "image/png", "iVBORw0KGgo="},
+		{"DaTa:IMAGE/JpG;base64,/9j/4A==", "image/jpeg", "/9j/4A=="},
 		{"data:image/jpeg;base64,/9j/4A==", "image/jpeg", "/9j/4A=="},
 		{"data:image/jpg;base64,/9j/4A==", "image/jpeg", "/9j/4A=="},
 		{"data:image/gif;base64,R0lG", "image/gif", "R0lG"},

@@ -5,7 +5,7 @@
     "messages": [
       {"role": "user", "content": [
         {"type": "text", "text": "What is in these?"},
-        {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+        {"type": "image_url", "image_url": {"url": "DATA:image/PNG;base64,iVBORw0KGgo="}},
         {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,/9j/4A==", "detail": "high"}, "cache_control": {"type": "ephemeral"}}
       ]}
     ]
